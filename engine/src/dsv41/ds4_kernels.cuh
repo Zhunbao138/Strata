@@ -261,8 +261,13 @@ struct Resp {
     int cpu[kWin];   // 1: part[t] is the CPU lane's weighted sum for token t
     float part[kWin][kMaxDim];
 };
-/// route() for the T tokens of a window, plus: plan_ptr[t][i] = vram[idx[t][i]] (0: not on the device), each token's x
-/// (dim floats) and picks into the request slot, then T and seq (req null: no request, the plan alone).
+/// CUDA-only full-residency routing and grouping for 1 to 6 rows, 384 experts and 6 picks.
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+void route_window384(const float* W, const float* x, int rows, float* logits, const float* bias, float scale,
+                     const unsigned long long* table, int* ids, float* weights, unsigned long long* plan,
+                     unsigned long long* grouped, int* starts, int* entries, int* ngroups, cudaStream_t s);
+#endif
+/// Publish the route and plan for a window, and notify the service thread if req is set.
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
@@ -357,7 +362,7 @@ constexpr int kArBlocks = 64;
 // The base sequence is written on the same stream before any graph in the window.
 void set_window_seq(unsigned* base, unsigned seq, cudaStream_t s);
 void fused_post4_window(const float* x, const float* res, const float* post, const float* comb, float* out,
-                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s, bool overlap4 = false);
+                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s, bool overlap4 = false, bool warp4 = false);
 void fused_post4(const float* x, const float* res, const float* post, const float* comb, float* out,
                  int T, const ArGroup& a, int mi, unsigned seq, bool prefetch, cudaStream_t s);
 void split_norm4(const float* h, const float* prev, const float* w, int T, float eps, float* x,

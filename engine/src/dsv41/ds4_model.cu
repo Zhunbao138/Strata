@@ -1348,6 +1348,7 @@ struct Model::Impl {
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
     int decode_mask = 0;
+    bool router_mode = false;
     bool resident4 = false;
     bool uneven4 = false;             // opt-in for 9 aligned GGUF FFN blocks on four GPUs
     bool par = false;                 // threads mode (the windows: decode)
@@ -4309,7 +4310,8 @@ struct Model::Impl {
                 std::all_of(L.begin(), L.end(), [](const Layer& l) {
                     return l.n_exp > 0 && l.n_vram == l.n_exp && l.n_main == l.n_exp && l.vram_tab;
                 });
-            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 268435455;
+            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 2147483647;
+            if (auto* v = std::getenv("DS4_ROUTE384")) router_mode = std::atoi(v) == 1;
             std::fprintf(stderr,"ds4: decode mask=%d resident=%d ahead=%d\n",decode_mask,(int)resident4,ahead_mode);
         }
 #endif
@@ -15538,7 +15540,16 @@ struct Model::Impl {
                 // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
                 // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
                 // router made), and waits for the answer only before the experts' sum
-                gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+                bool routed = false;
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (router_mode && wp.link_layers && T >= 1 && T <= 6 && !l.mtp && !wp.vl &&
+                    l.n_exp == 384 && l.k_exp == 6 && D == 5120 && wp.resident_route) {
+                    route_window384(l.gate_w, d.x, T, d.glog, l.gate_bias, g.route_scale, l.vram_tab,
+                                    d.ridx, d.rw, d.plan_ptr, d.grp_ptr, d.grp_start, d.grp_ent, d.n_groups, s);
+                    routed = true;
+                }
+#endif
+                if (!routed) gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
                 const unsigned sq = wp.seq[l.il];
                 const int slot = (int) (sq % kRing);
                 // With all experts permanently resident the mailbox would
@@ -15555,11 +15566,12 @@ struct Model::Impl {
                     route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                     na[a - 1] = m;
                 }
-                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
+                if (!routed) route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                               d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                               na[1]);
                 const bool reuse_x = (tune & 4194304) && gg::shared_q5(l.s1, l.s3, l.s2, d.x, d.sg, d.su,
-                                                                       d.sh_out, D, FF, T, g.lim, s);
+                                                                       d.sh_out, D, FF, T, g.lim, s,
+                                                                       (tune & 1073741824) && wp.link_layers && !wp.nrow && !l.mtp);
                 if (!reuse_x) {
                     if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
                     swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
@@ -15633,7 +15645,7 @@ struct Model::Impl {
                     mw.grp_start = d.grp_start;
                     mw.grp_ent = d.grp_ent;
                     mw.n_groups = d.n_groups;
-                    gf::moe_win_group(mw, s, (tune & 64) != 0);
+                    if (!routed) gf::moe_win_group(mw, s, (tune & 64) != 0);
                     x3::WinArgs wa;
                     wa.grp_ptr = d.grp_ptr;
                     wa.grp_start = d.grp_start;
@@ -15659,7 +15671,7 @@ struct Model::Impl {
                     wa.n_embd = D;
                     wa.n_ff = FF;
                     wa.limit = g.lim;
-                    if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, tune, reuse_x) : x3::win_experts(wa, s))) {
+                    if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, wp.link_layers ? tune : tune & ~268435456, reuse_x) : x3::win_experts(wa, s))) {
                         err = "exl3 win_experts failed";
                         return false;
                     }
@@ -15677,18 +15689,19 @@ struct Model::Impl {
                               std::find(g.d_targets.begin(), g.d_targets.end(), next) == g.d_targets.end();
             const unsigned first = (unsigned) l.il * 2 + 1;
             const bool overlap4 = (tune & 33554432) != 0;
+            const bool warp4 = (tune & 536870912) != 0;
             auto bridge = [&]() -> bool {
                 if (!project_out()) return false;
-                fused_post4_window(d.ao, d.h, d.a_post, d.a_comb, d.h2, T, ag, mi, first, d.window_seq, s, overlap4);
+                fused_post4_window(d.ao, d.h, d.a_post, d.a_comb, d.h2, T, ag, mi, first, d.window_seq, s, overlap4, warp4);
                 std::swap(d.h, d.h2);
                 const bool ok = ffn();
                 std::swap(d.h, d.h2);
                 if (!ok) return false;
-                fused_post4_window(d.moe_out, d.h2, d.f_post, d.f_comb, d.h, T, ag, mi, first+1, d.window_seq, s, overlap4);
+                fused_post4_window(d.moe_out, d.h2, d.f_post, d.f_comb, d.h, T, ag, mi, first+1, d.window_seq, s, overlap4, warp4);
                 return !link || project(member(L[(size_t) next], mi));
             };
             auto& entry = d.decode_graphs[{kMaxL + l.il, T}];
-            const int mode = (tune & (511 | 524288 | 4194304 | 33554432)) | (link ? 262144 : 0);
+            const int mode = (tune & (511 | 524288 | 4194304 | 33554432 | 268435456 | 536870912 | 1073741824)) | (router_mode << 12) | (link ? 262144 : 0);
             if (!entry.run(s, d.h, mode, d.id, l.il, T, "Bridge", bridge, err)) return false;
             // Host state advances on every call, including graph replay and eager fallback.
             d.ar_seq += 2;
@@ -15699,7 +15712,7 @@ struct Model::Impl {
         }
         if ((tune & 32) && !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2")) {
             auto& entry = d.decode_graphs[{l.il, T}];
-            if (!entry.run(s, d.h, tune & (511 | 524288 | 4194304), d.id, l.il, T, "FFN", ffn, err)) return false;
+            if (!entry.run(s, d.h, tune & (511 | 524288 | 4194304 | 1073741824), d.id, l.il, T, "FFN", ffn, err)) return false;
             if (entry.exec && ++d.graph_launches == 256)
                 std::fprintf(stderr, "ds4: GPU=%d FFN graph replay confirmed\n",d.id);
         } else
