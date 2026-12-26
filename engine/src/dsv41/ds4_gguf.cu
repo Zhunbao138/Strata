@@ -1492,18 +1492,74 @@ void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t 
     check("act_q8k");
 }
 
-void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s) {
+// Shared expert SwiGLU immediately followed by the same per-32 int8 rounding as q8_quant.
+__global__ void __launch_bounds__(kThreads) swiglu_q8_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                            float lim, int8_t* __restrict__ q, float* __restrict__ d) {
+    const int i = blockIdx.x * kThreads + threadIdx.x;
+    float gv = gate[i], uv = up[i];
+    if (lim > 0.0f) {
+        gv = fminf(gv, lim);
+        uv = fminf(fmaxf(uv, -lim), lim);
+    }
+    const float v = gv / (1.0f + expf(-gv)) * uv;
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float sc = am / 127.0f;
+    q[i] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+    if (!(threadIdx.x & 31)) d[i / 32] = sc;
+}
+
+// The shared and routed experts read the same normalized input. Preserve xq and xd
+// in the per-stream scratch until the routed gate/up consumes them later on s.
+bool shared_q5(const x3::Mat& gate, const x3::Mat& up, const x3::Mat& down, const float* x,
+               float* sg, float* su, float* out, int D, int FF, int T, float lim, cudaStream_t s) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (D != 5120 || (FF != 512 && FF != 768) || T < 1 || T > kMaxEnt || iq_q8k()) return false;
+    auto valid = [](const x3::Mat& m, int k, int n) {
+        return m.fmt == kFmtGG && m.K == iq::kQ5_K && m.raw && m.k == k && m.n == n;
+    };
+    if (!valid(gate, D, FF) || !valid(up, D, FF) || !valid(down, FF, D)) return false;
+    Scratch* sc = scratch(s);
+    if (!sc) return false;
+    auto task = [&](const x3::Mat& m, const int8_t* q, const float* d, float* y) {
+        iq::MvJob b{};
+        b.w = (const uint8_t*) m.raw;
+        b.ld = row_stride(m);
+        b.type = m.K;
+        b.k = m.k;
+        b.n = m.n;
+        b.ncol = T;
+        b.xq = q;
+        b.xd = d;
+        b.y = y;
+        b.ycs = m.n;
+        return b;
+    };
+    q8_quant(x, D, T, D, sc->xq, sc->xd, s);
+    const iq::MvJob gu[] = {task(gate, sc->xq, sc->xd, sg), task(up, sc->xq, sc->xd, su)};
+    if (!iq::mv(gu, 2, s)) return false;
+    strata_ds4_launch(swiglu_q8_kernel, (T * FF) / kThreads, kThreads, 0, s, sg, su, lim, sc->hq, sc->hd);
+    const iq::MvJob dn = task(down, sc->hq, sc->hd, out);
+    return iq::mv(&dn, 1, s);
+#else
+    return false;
+#endif
+}
+
+void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s, int tune, bool reuse_x) {
     if (!mx_geometry("moe_gate_up", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
     if (!mx_experts(a.lay)) {   // low-bit experts: ds4_iq's kernels
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_gate_up")) return;
+        if (tune & 524288) ia.pack = 4;
         ia.plan_ptr = a.plan_ptr;
         ia.h = h;
         ia.xq = sc->xq;
         ia.xd = sc->xd;
-        iq_act_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
+        if (!reuse_x) iq_act_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
         iq::gate_up(ia, a.k, 1, s);
         check("moe_gate_up");
         return;
@@ -1527,7 +1583,7 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     check("moe_gate_up");
 }
 
-void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s, int tune) {
     if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
@@ -1541,6 +1597,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     if (!mx_experts(a.lay)) {   // low-bit experts: ds4_iq's down, then the same combine
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down")) return;
+        if (tune & 524288) ia.pack = 4;
         ia.plan_ptr = a.plan_ptr;
         ia.part = sc->part;
         ia.hq = sc->hq;
@@ -1574,7 +1631,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s, int tune) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int tune, bool reuse_x) {
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
@@ -1600,7 +1657,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int tune) {
     iq::Args ia;
     if (!mx) {   // low-bit experts: ds4_iq's kernels on the same groups and scratch
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts")) return false;
-        ia.pack = (tune >> 7) & 3;
+        ia.pack = (tune & 524288) ? 4 : (tune >> 7) & 3;
         ia.grp_ptr = a.grp_ptr;
         ia.grp_start = a.grp_start;
         ia.grp_ent = a.grp_ent;
@@ -1612,7 +1669,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int tune) {
         ia.hq = sc->hq;
         ia.hd = sc->hd;
     }
-    (mx_experts(a.lay) ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    if (!reuse_x) (mx_experts(a.lay) ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
     if (mx) {
 #if defined(STRATA_METAL)
         // mx_gate_up_kernel on the Metal dispatch; the launch below is the fallback

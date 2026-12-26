@@ -189,6 +189,12 @@ void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, i
 void ring_restore(uint8_t* ring, const uint8_t* backup, int64_t p0, int n, int keep, int T, int d, cudaStream_t s);
 /// The same for up to kMaxRingBatch layers' rings at once (one launch).
 constexpr int kMaxRingBatch = 64;
+struct Undo2Batch {
+    float *state[kMaxRingBatch] = {}, *scores[kMaxRingBatch] = {};
+    const float* undo[kMaxRingBatch] = {};
+    int n = 0;
+};
+void undo2_batch(const Undo2Batch& b, int p0, int T, int keep, cudaStream_t s);
 struct RingBatch {
     uint8_t* ring[kMaxRingBatch] = {};
     const uint8_t* bak[kMaxRingBatch] = {};
@@ -289,6 +295,7 @@ void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const in
 /// into a host-mapped slot {value, index, seq}; every member's slot of the step -> the global argmax into *tok and its
 /// E row (E host-mapped) into erow.
 void markov_share(float* logits, const uint16_t* H, const uint16_t* erow, int vn, int R, cudaStream_t s);
+void argmax_rows(const float* row, int vn, int v0, int stride, int T, unsigned* slots, cudaStream_t s);
 void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s);
 void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow, int R,
                  cudaStream_t s);
@@ -333,6 +340,10 @@ struct ArGroup {
     bool prefetch4 = false;
 };
 constexpr int kArBlocks = 64;
+// The base sequence is written on the same stream before any graph in the window.
+void set_window_seq(unsigned* base, unsigned seq, cudaStream_t s);
+void fused_post4_window(const float* x, const float* res, const float* post, const float* comb, float* out,
+                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s);
 void fused_post4(const float* x, const float* res, const float* post, const float* comb, float* out,
                  int T, const ArGroup& a, int mi, unsigned seq, bool prefetch, cudaStream_t s);
 void split_norm4(const float* h, const float* prev, const float* w, int T, float eps, float* x,

@@ -807,6 +807,8 @@ struct Dev {
     // MoE's grouping scratch
     int grp = 0, mi = 0;
     unsigned ar_seq = 0;
+    unsigned* window_seq = nullptr;
+    unsigned long long linked_launches = 0;
     unsigned* xcnt = nullptr;
     unsigned* hccnt = nullptr;   // [kWin] hc_mix_split's per-token block counters (zeroed at allocation, left zero)
     // the head group's members (the last layer's group): each its columns (split128 of V) of the head and the norms;
@@ -1306,6 +1308,7 @@ struct WindowGraphs {
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
     bool resident_route = false;
+    bool link_layers = false;
     bool par = false, async = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
@@ -1491,6 +1494,18 @@ struct Model::Impl {
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps
     cudaEvent_t ev_seed = nullptr;    // the drafter's seeding read h_taps: the next window's taps wait for it
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    // Only the single-conversation verification path stages next-round drafter KV.
+    // The side stream never writes a live ring or uses the trunk's shared scratch.
+    struct SeedPipeline {
+        cudaStream_t st = nullptr;
+        cudaEvent_t ready = nullptr, done = nullptr;
+        float *projected = nullptr, *kv = nullptr;
+        uint16_t* ext = nullptr;
+        bool pending = false;
+        unsigned launches = 0;
+    } seed_pipe;
+#endif
     float* d_confv = nullptr;         // on the head device
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
     float conf_threshold = std::getenv("DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("DS4_DSPARK_CONF")) : 0.5f;
@@ -1544,6 +1559,9 @@ struct Model::Impl {
     // host side of the CPU lane, a window's rows
     float *h_x = nullptr, *h_w = nullptr, *h_part = nullptr;
     int* h_idx = nullptr;
+    unsigned* local_picks = nullptr;
+    bool verdict_only = false;
+    unsigned compact_windows = 0;
     int* h_idx_a = nullptr;   // (Metal) the lookahead's guessed picks, 2 x kPicks
     uint8_t* h_eg = nullptr;          // the window's Engram rows: [engram layer][token] of [cols][hd] then the scales
     // the Engram rows' reader (its own threads and file handles), the rows already fetched, the window's batches (one
@@ -2325,6 +2343,15 @@ struct Model::Impl {
             if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) continue;
             if (cudaSetDevice(m.dev) == cudaSuccess) (void) cudaEventDestroy(m.ev);
         }
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (seed_pipe.st) {
+            cudaSetDevice(devs[(size_t) d_dev].id);
+            cudaStreamSynchronize(seed_pipe.st);
+            if (seed_pipe.done) cudaEventDestroy(seed_pipe.done);
+            if (seed_pipe.ready) cudaEventDestroy(seed_pipe.ready);
+            cudaStreamDestroy(seed_pipe.st);
+        }
+#endif
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
@@ -3731,6 +3758,7 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
+            if (!dalloc(d, d.window_seq, 1, err)) return false;
             if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hccnt, kWin, err) || !hmap(d.hand, bounce_bytes(), err) || !hmap(d.hand_flag, 32, err) ||
                 !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) || !dalloc(d, d.grp_ent, P, err) ||
                 !dalloc(d, d.n_groups, 4, err))
@@ -4281,10 +4309,30 @@ struct Model::Impl {
                 std::all_of(L.begin(), L.end(), [](const Layer& l) {
                     return l.n_exp > 0 && l.n_vram == l.n_exp && l.n_main == l.n_exp && l.vram_tab;
                 });
-            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 262143;
+            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 16777215;
             std::fprintf(stderr,"ds4: decode mask=%d resident=%d ahead=%d\n",decode_mask,(int)resident4,ahead_mode);
         }
 #endif
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (((decode_mask & 1048576)) && resident4 && par && !dump_d && !prof_on &&
+            g.n_mtp > 0 && g.n_mtp <= x3::kMaxMvJobs && d_dev == head_dev && g.hd == 512 &&
+            d_main_proj.fmt == gg::kFmtBF16 && g.d_targets.size() == 3 &&
+            g.d_targets[0] < g.d_targets[1] && g.d_targets[1] < g.d_targets[2] &&
+            std::all_of(L.begin() + g.nl, L.end(), [&](const Layer& l) {
+                return l.dev == d_dev && l.wkv.fmt == gg::kFmtBF16;
+            })) {
+            auto& p = seed_pipe;
+            Dev& d = devs[(size_t) d_dev];
+            if (!dalloc(d, p.projected, (size_t) kWin * g.dim, err) ||
+                !dalloc(d, p.kv, (size_t) g.n_mtp * kWin * g.hd, err) ||
+                !dalloc(d, p.ext, (size_t) (g.win + g.n_mtp * kWin) * g.hd, err)) return false;
+            CK(cudaStreamCreateWithFlags(&p.st, cudaStreamNonBlocking));
+            CK(cudaEventCreateWithFlags(&p.ready, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming));
+        }
+#endif
+        if (o.verdict_only && resident4 && par && head_nm() == 4 && ((decode_mask & 2097152)) &&
+            !hmap(local_picks, (size_t) kWin * 4 * 4, err)) return false;
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
         calibrate_paths();
         lane_setup();
@@ -11734,6 +11782,63 @@ struct Model::Impl {
                    return il >= 0 && il < g.nl && L[(size_t) il].dev == d_dev;
                });
     }
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    // The BF16 GEMV accumulates each activation independently with identical warp
+    // reductions at every window width. Project all rows now, commit only after verify.
+    bool stage_seed(Dev& d, int T, int64_t p0, std::string& err) {
+        auto& p = seed_pipe;
+        cudaStreamCaptureStatus status;
+        CK(cudaStreamIsCapturing(d.st, &status));
+        if (status != cudaStreamCaptureStatusNone) return true;
+        CK(cudaEventRecord(p.ready, d.st));
+        CK(cudaStreamWaitEvent(p.st, p.ready, 0));
+        const int D = g.dim, HD = g.hd;
+        x3::MvJob proj = job(d_main_proj, d.tap, p.projected, T, g.d_targets.size() * D, D);
+        if (!gg::mv(&proj, 1, p.st)) {
+            err = "DSpark seed projection failed";
+            return false;
+        }
+        Finish fm;
+        fm.w = d_main_norm;
+        fm.eps = g.eps;
+        finish(p.projected, T, D, D, fm, p.st);
+        x3::MvJob kv[x3::kMaxMvJobs];
+        const size_t stride = (size_t) kWin * HD;
+        for (int i = 0; i < g.n_mtp; ++i)
+            kv[i] = job(L[(size_t) (g.nl + i)].wkv, p.projected, p.kv + i * stride, T, D, HD);
+        if (!gg::mv(kv, g.n_mtp, p.st)) {
+            err = "DSpark seed KV projection failed";
+            return false;
+        }
+        for (int i = 0; i < g.n_mtp; ++i) {
+            Finish fk;
+            fk.w = L[(size_t) (g.nl + i)].kv_norm;
+            fk.eps = g.eps;
+            fk.rd = g.rd;
+            fk.pos = (int) p0;
+            fk.freqs = d.freqs_win;
+            fk.quant = 1;
+            fk.dst = p.ext + (size_t) g.win * HD + i * stride;
+            fk.dst_stride = HD;
+            finish(p.kv + i * stride, T, HD, HD, fk, p.st);
+        }
+        CK(cudaEventRecord(p.done, p.st));
+        p.pending = true;
+        return true;
+    }
+    // Reuse of tap and ext is ordered by the leader's stream, including on a rejection.
+    bool commit_seed(int64_t p0, int keep, std::string& err) {
+        auto& p = seed_pipe;
+        Dev& d = devs[(size_t) d_dev];
+        CK(cudaSetDevice(d.id));
+        CK(cudaStreamWaitEvent(d.st, p.done, 0));
+        for (int i = 0; i < g.n_mtp; ++i)
+            ext_to_ring(p.ext + (size_t) i * kWin * g.hd, L[(size_t) (g.nl + i)].win,
+                        p0, g.win, keep, g.hd, d.st);
+        if (++p.launches == 16) std::fprintf(stderr, "ds4: GPU=%d DSpark seed pipeline active\n", d.id);
+        return true;
+    }
+#endif
     bool seed_drafter(int64_t p0, int n, int row0, std::string& err, bool chunk_taps = false) {
         if (g.n_mtp == 0 || n <= 0) return true;
         if (n > kWin * kPicks) {
@@ -12259,17 +12364,51 @@ struct Model::Impl {
         int tk[kWin];
         tk[0] = y;
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        seed_pipe.pending = false;
+#endif
+        // With penalties or sampling, verification still needs the whole vocabulary.
+        verdict_only = local_picks && (decode_mask & 2097152) && temperature <= 0.0f && pen_n <= 0 &&
+                       !logits_all && !prof_on && !dump_d && !dump_s;
         spec_win = true;
         const double tv = now_ms();
         const bool ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        const bool local = verdict_only;
+        verdict_only = false;
         st.verify_ms += now_ms() - tv;
         spec_win = false;
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (!ok && seed_pipe.st) {
+            cudaSetDevice(devs[(size_t) d_dev].id);
+            cudaStreamSynchronize(seed_pipe.st);
+        }
+#endif
         if (!ok) return false;
         Dev& hd = devs[(size_t) head_dev];
         cudaSetDevice(hd.id);
         int m = 0;
         // (penalties: row t counts the tokens up to its own position - y and the drafts before it, toks[0 .. p0 + 1 + t))
-        if (temperature <= 0.0f) {
+        if (local) {
+            // The leader has already synchronized its stream in forward(). Each other
+            // event covers just that GPU's disjoint, host-mapped winner array.
+            const auto& group = groups[(size_t) hd.grp];
+            for (int rank = 1; rank < 4; ++rank)
+                CK(cudaEventSynchronize(devs[(size_t) group.mem[rank]].ev));
+            for (int t = 0; t < T; ++t) {
+                int best = 0;
+                float value = -INFINITY;
+                for (int rank = 0; rank < 4; ++rank) {
+                    const unsigned* slot = local_picks + (rank * kWin + t) * 4;
+                    float x;
+                    std::memcpy(&x, slot, sizeof(float));
+                    if (x > value) { value = x; best = (int) slot[1]; }
+                }
+                h_idx[t] = best;
+            }
+            if (++compact_windows == 16) std::fprintf(stderr,"ds4: TP4 greedy verification active\n");
+            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+            next = h_idx[m];
+        } else if (temperature <= 0.0f) {
             strata::dsv41k::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
@@ -12324,6 +12463,11 @@ struct Model::Impl {
         }
         drafts_q = false;
         rollback(p0, T, m + 1);
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (seed_pipe.pending) {
+            if (!commit_seed(p0, m + 1, err)) return false;
+        } else
+#endif
         if (!seed_drafter(p0, m + 1, 0, err)) return false;
         accepted = m;
         st.drafts_offered += n;
@@ -12339,6 +12483,9 @@ struct Model::Impl {
     // (the compressed KV and the index keys past them are written again when those positions come)
     void rollback(int64_t p0, int T, int keep) {
         if (keep >= T) return;
+        const bool batch_undo = (decode_mask & 8388608) && (decode_mask & 131072) &&
+                                resident4 && devs.size() == 4 && g.hd == 512;
+        Undo2Batch undo[4];
         // the ring rows: one launch a device for all its layers (a launch a layer and member was ~300 on 8-way tensor
         // parallel, a millisecond of the host's before the next draft)
         std::vector<RingBatch> rb(devs.size());
@@ -12364,6 +12511,15 @@ struct Model::Impl {
                 Layer& l = member(L[(size_t) il], m);
                 Dev& d = devs[(size_t) l.dev];
                 if (l.c_snap != nullptr) {
+                    // Distinct source layers own disjoint states and backups. Defer the
+                    // short ring undos so the host only switches devices once per batch.
+                    if (batch_undo && l.ratio == 2 && undo[l.dev].n < kMaxRingBatch) {
+                        Undo2Batch& b = undo[l.dev];
+                        b.state[b.n] = l.c_kv;
+                        b.scores[b.n] = l.c_score;
+                        b.undo[b.n++] = l.c_rows;
+                        continue;
+                    }
                     cudaSetDevice(d.id);
                     if ((decode_mask & 131072) && l.ratio == 2 && g.hd == 512) {
                         undo2(l.c_kv, l.c_score, l.c_rows, (int) p0, T, keep, d.st);
@@ -12376,6 +12532,13 @@ struct Model::Impl {
                                  g.hd, l.c_norm, g.eps, d.latent, d.st);
                 }
             }
+        if (batch_undo) {
+            for (int di = 0; di < 4; ++di) {
+                if (!undo[di].n) continue;
+                cudaSetDevice(devs[di].id);
+                undo2_batch(undo[di], (int) p0, T, keep, devs[di].st);
+            }
+        }
         pos = p0 + keep;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
@@ -14288,6 +14451,16 @@ struct Model::Impl {
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
+#if defined(__linux__) && defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        // Each participating GPU must execute exactly two fused collectives per layer.
+        // Never cache the address of a swappable NUMA mapping or a conversation's KV.
+        wp.link_layers = (decode_mask & 262144) && (decode_mask & 53) == 53 &&
+                         wp.resident_route && wp.async && !wp.nrow && !wp.vl && T > 0 && T <= 6 &&
+                         comm_mode == 6 && groups.size() == 1 &&
+                         groups[0].ar.tuned && groups[0].ar.nm == 4 && groups[0].ar.slots >= 2 &&
+                         !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2") &&
+                         std::all_of(L.begin(), L.begin() + g.nl, [](const Layer& l){ return l.nm == 4 && !l.mtp; });
+#endif
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
             if (l.ratio > 0) {
@@ -14401,6 +14574,15 @@ struct Model::Impl {
         if (n_logits <= 0) return true;
         const int t0 = T - n_logits;
         hc_pre_norm(d.h + (size_t) t0 * H * D, d.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, d.st);
+        if (verdict_only) {
+            if (!head_share(d, d.mi, d.x, n_logits, err, false)) return false;
+            int v0, vn;
+            head_cols(4, d.mi, v0, vn);
+            argmax_rows(d.mi ? d.logits_part : d.logits, vn, v0, d.mi ? vn : g.vocab, n_logits,
+                        local_picks + d.mi * kWin * 4, d.st);
+            if (d.mi) CK(cudaEventRecord(d.ev, d.st));
+            return true;
+        }
         return head_share(d, d.mi, d.x, n_logits, err);
     }
 
@@ -14415,6 +14597,11 @@ struct Model::Impl {
         if (local_window_taps()) {
             // The group leader also seeds on this stream. Use the same row layout as h_taps.
             hc_mean(d.h, T, g.hc, D, d.tap + j * D, nt * D, d.st);
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (seed_pipe.st && (decode_mask & 1048576) && spec_win && wplan.nrow == 0 &&
+                !wplan.vl && j + 1 == nt)
+                return stage_seed(d, T, pos, err);
+#endif
             return true;
         }
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
@@ -14631,6 +14818,8 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
+        bool projected = false;
+        if (wp.link_layers) set_window_seq(d.window_seq, d.ar_seq, s);
         bool started = false;
         std::vector<char> got(srcs.size(), 0);
         for (int il = 0; il < g.nl; ++il) {
@@ -14684,7 +14873,7 @@ struct Model::Impl {
                 if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
             }
             if (mi == 0 && !tap(d, il, T, err)) return false;
-            if (!layer(L0, mi, p0, T, wp, err)) return false;
+            if (!layer(L0, mi, p0, T, wp, err, wp.link_layers ? &projected : nullptr)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
@@ -15053,7 +15242,8 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
-    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err,
+               bool* projected = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -15157,7 +15347,8 @@ struct Model::Impl {
         }
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
-        auto qkv = [&]() -> bool {
+        auto project = [&](Layer& l) -> bool {
+            const int NHL = l.ahn, HQ = NHL * HD;
             // attention
 #if defined(STRATA_METAL)
             hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
@@ -15197,17 +15388,20 @@ struct Model::Impl {
             if (NHL > 0 && !mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
             return true;
         };
+        if (!projected || !*projected) {
+            auto qkv = [&]() -> bool { return project(l); };
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        if ((decode_mask & 1024) && wp.resident_route && paired && !wp.vl && !l.mtp &&
-            !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2")) {
-            // Negative keys separate the input projections from the FFN for this layer.
-            auto& entry = d.decode_graphs[{-1 - l.il, T}];
-            if (!entry.run(s, d.h, 1024, d.id, l.il, T, "QKV", qkv, err)) return false;
-            if (entry.exec && ++d.qkv_launches == 256)
-                std::fprintf(stderr, "ds4: GPU=%d QKV graph replay confirmed\n", d.id);
-        } else
+            if ((decode_mask & 1024) && wp.resident_route && paired && !wp.vl && !l.mtp &&
+                !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2")) {
+                // Negative keys separate the input projections from the FFN for this layer.
+                auto& entry = d.decode_graphs[{-1 - l.il, T}];
+                if (!entry.run(s, d.h, 1024, d.id, l.il, T, "QKV", qkv, err)) return false;
+                if (entry.exec && ++d.qkv_launches == 256)
+                    std::fprintf(stderr, "ds4: GPU=%d QKV graph replay confirmed\n", d.id);
+            } else
 #endif
-        if (!qkv()) return false;
+            if (!qkv()) return false;
+        }
         if (NHL > 0) {
             Finish fr;
             fr.rd = g.rd;
@@ -15242,20 +15436,26 @@ struct Model::Impl {
             }
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
-        if (NHL > 0) {
-            x3::MvJob j[16];
-            const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
-            if (!mv_n(d, j, OG, err)) return false;
-            if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
-        } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
-        dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
-        reduce_post(d.ao, d.a_post, d.a_comb);
-        std::swap(d.h, d.h2);
-        if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
-        dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-        prof_mark(d, 1);
+        auto project_out = [&]() -> bool {
+            if (NHL > 0) {
+                x3::MvJob j[16];
+                const int per = HQ / OG;
+                for (int gi = 0; gi < OG; ++gi)
+                    j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
+                if (!mv_n(d, j, OG, err)) return false;
+                if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+            dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
+            return true;
+        };
+        if (!projected) {
+            if (!project_out()) return false;
+            reduce_post(d.ao, d.a_post, d.a_comb);
+            std::swap(d.h, d.h2);
+            if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
+            dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
+            prof_mark(d, 1);
+        }
         const int tune = wp.resident_route && paired && !wp.vl ? decode_mask : 0;
         auto ffn = [&]() -> bool {
             // the MoE
@@ -15300,9 +15500,13 @@ struct Model::Impl {
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                               d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                               na[1]);
-                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-                swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
-                if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+                const bool reuse_x = (tune & 4194304) && gg::shared_q5(l.s1, l.s3, l.s2, d.x, d.sg, d.su,
+                                                                       d.sh_out, D, FF, T, g.lim, s);
+                if (!reuse_x) {
+                    if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
+                    swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+                    if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+                }
                 prof_mark(d, 2);
                 const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
                 if (T == 1 && moe_token_path) {
@@ -15332,7 +15536,7 @@ struct Model::Impl {
                         });
                     }
                     const double m0 = tlog2 ? now_ms() : 0.0;
-                    if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
+                    if (mx) gg::moe_gate_up(ma, d.x, d.xg, s, tune, reuse_x);
                     else x3::moe_gate_up(ma, d.x, d.xg, s);
                     const double m1 = tlog2 ? now_ms() : 0.0;
                     prof_mark(d, 3);
@@ -15351,7 +15555,7 @@ struct Model::Impl {
                     if (lead) wait_seq(&resps[slot].seq, sq, s);
                     const double m2 = tlog2 ? now_ms() : 0.0;
                     prof_mark(d, 4);
-                    if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                    if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s, tune);
                     else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                     if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
                 } else {   // each distinct expert read once for the window's tokens
@@ -15397,7 +15601,7 @@ struct Model::Impl {
                     wa.n_embd = D;
                     wa.n_ff = FF;
                     wa.limit = g.lim;
-                    if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, tune) : x3::win_experts(wa, s))) {
+                    if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, tune, reuse_x) : x3::win_experts(wa, s))) {
                         err = "exl3 win_experts failed";
                         return false;
                     }
@@ -15407,9 +15611,36 @@ struct Model::Impl {
             return true;
         };
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (projected) {
+            // The current attention is complete. Keep dynamic cache writes and rotary
+            // positions outside. A tap or Engram gate must precede its own QKV.
+            const int next = l.il + 1;
+            const bool link = next < g.nl && L[(size_t) next].eg < 0 &&
+                              std::find(g.d_targets.begin(), g.d_targets.end(), next) == g.d_targets.end();
+            const unsigned first = (unsigned) l.il * 2 + 1;
+            auto bridge = [&]() -> bool {
+                if (!project_out()) return false;
+                fused_post4_window(d.ao, d.h, d.a_post, d.a_comb, d.h2, T, ag, mi, first, d.window_seq, s);
+                std::swap(d.h, d.h2);
+                const bool ok = ffn();
+                std::swap(d.h, d.h2);
+                if (!ok) return false;
+                fused_post4_window(d.moe_out, d.h2, d.f_post, d.f_comb, d.h, T, ag, mi, first+1, d.window_seq, s);
+                return !link || project(member(L[(size_t) next], mi));
+            };
+            auto& entry = d.decode_graphs[{kMaxL + l.il, T}];
+            const int mode = (tune & (511 | 524288 | 4194304)) | (link ? 262144 : 0);
+            if (!entry.run(s, d.h, mode, d.id, l.il, T, "Bridge", bridge, err)) return false;
+            // Host state advances on every call, including graph replay and eager fallback.
+            d.ar_seq += 2;
+            *projected = link;
+            if (link && entry.exec && ++d.linked_launches == 256)
+                std::fprintf(stderr, "ds4: GPU=%d Bridge graph replay confirmed\n", d.id);
+            return true;
+        }
         if ((tune & 32) && !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2")) {
             auto& entry = d.decode_graphs[{l.il, T}];
-            if (!entry.run(s, d.h, tune & 511, d.id, l.il, T, "FFN", ffn, err)) return false;
+            if (!entry.run(s, d.h, tune & (511 | 524288 | 4194304), d.id, l.il, T, "FFN", ffn, err)) return false;
             if (entry.exec && ++d.graph_launches == 256)
                 std::fprintf(stderr, "ds4: GPU=%d FFN graph replay confirmed\n",d.id);
         } else

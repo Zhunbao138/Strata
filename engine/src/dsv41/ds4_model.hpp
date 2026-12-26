@@ -74,6 +74,7 @@ struct Options {
     // decode windows recorded into CUDA graphs, a few layers a graph, instead of launched kernel by kernel (WindowGraphs,
     // ds4_model.cu): the same kernels in the same order.  One NVIDIA GPU, one host thread, no streamed experts; else ignored
     bool decode_graphs = false;
+    bool verdict_only = false;   // the serving loop never reads raw logits after verify()
     bool vision = true;               // the vision tower (the checkpoint's vision.* / aligner.*), when it has one
     std::string vision_mode = "auto"; // "auto" (CPU on discrete <22 GiB, GPU on >=22 GiB/UMA), "gpu", or "cpu"
     bool vision_only = false;         // (tests) load the vision tower alone: encode_image() and nothing else

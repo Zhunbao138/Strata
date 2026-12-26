@@ -694,7 +694,7 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 
 // grid (n_ff / (8 RW), groups): RW rows of the gate and of the up a warp, NE of the group's entries a pass (each
 // sub-block decoded once for them) -> h = the clamped swiglu
-template <int T, int NE, int RW = kGuRW, bool lean = false, bool packed_iq1 = false>
+template <int T, int NE, int RW = kGuRW, bool lean = false, bool packed_iq1 = false, bool exact = false>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
@@ -720,12 +720,13 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
         m1 = a.grp_start[grp + 1];
     } else if (!group(a, grp, blob, m0, m1)) continue;
     if (!loaded) { load_tab_fast<T>(tab); if constexpr (lean) __syncthreads(); loaded = true; }
-    for (int mm = m0; mm < m1; mm += NE) {
-        const int ne = min(NE, m1 - mm);
+    auto pass = [&](int mm, auto count) {
+        constexpr int N = decltype(count)::value;
+        const int ne = exact ? N : min(N, m1 - mm);
         if constexpr (lean) {
             // Uniform reads, no block barrier per item. The codebook is immutable.
             #pragma unroll
-            for (int u=0; u<NE; ++u)
+            for (int u=0; u<N; ++u)
                 local[u] = u < ne ? a.grp_ent[mm + u] : 0;
         } else {
         __syncthreads();
@@ -741,9 +742,9 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
             const int ib0 = lane & (kBPS - 1), blk0 = lane / kBPS;
             const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
             const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
-            float ag[NE], au[NE];
+            float ag[N], au[N];
 #pragma unroll
-            for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
+            for (int i = 0; i < N; ++i) ag[i] = au[i] = 0.0f;
             // a lane's sub-blocks: kb = lane + LPR j = 8 blk + ib with ib fixed (the 32-value types: blk = kb)
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
@@ -751,7 +752,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                 decode_window_b<T, packed_iq1>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
                 decode_window_b<T, packed_iq1>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
 #pragma unroll
-                for (int i = 0; i < NE; ++i)
+                for (int i = 0; i < N; ++i)
                     if (i < ne) {
                         const int4* xp = (const int4*) (a.xq + (size_t) (lean ? (local[i] >> 3) : xr[i]) * a.n_embd + (size_t) kb * 32);
                         const int4 xa = xp[0], xb = xp[1];
@@ -761,18 +762,28 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                     }
             }
 #pragma unroll
-            for (int i = 0; i < NE; ++i)
+            for (int i = 0; i < N; ++i)
                 if (i < ne) {
                     const float gv = lanes_sum<RW>(ag[i]), uv = lanes_sum<RW>(au[i]);
                     if (lane == 0) a.h[(size_t) (lean ? local[i] : es[i]) * a.n_ff + row] = swiglu(gv, uv, a.limit);
                 }
         }
+    };
+    if constexpr (exact) {
+        // Decode each weight block once for the two active rows. For odd counts the
+        // final row has a separate pass without testing/loading a second activation.
+        static_assert(lean && NE == 2);
+        int mm = m0;
+        for (; mm + 1 < m1; mm += 2) pass(mm, std::integral_constant<int, 2>{});
+        if (mm < m1) pass(mm, std::integral_constant<int, 1>{});
+    } else {
+        for (int mm = m0; mm < m1; mm += NE) pass(mm, std::integral_constant<int, NE>{});
     }
     }
 }
 
 // grid (n_embd / (8 RW), groups): RW rows of the down a warp for NE entries a pass, against their int8 h -> part
-template <int T, int NE, int RW = kDnRW, bool lean = false, bool packed_iq1 = false>
+template <int T, int NE, int RW = kDnRW, bool lean = false, bool packed_iq1 = false, bool exact = false>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
@@ -797,12 +808,13 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
         m1 = a.grp_start[grp + 1];
     } else if (!group(a, grp, blob, m0, m1)) continue;
     if (!loaded) { load_tab_fast<T>(tab); if constexpr (lean) __syncthreads(); loaded = true; }
-    for (int mm = m0; mm < m1; mm += NE) {
-        const int ne = min(NE, m1 - mm);
+    auto pass = [&](int mm, auto count) {
+        constexpr int N = decltype(count)::value;
+        const int ne = exact ? N : min(N, m1 - mm);
         if constexpr (lean) {
             // Uniform reads, no block barrier per item. The codebook is immutable.
             #pragma unroll
-            for (int u=0; u<NE; ++u)
+            for (int u=0; u<N; ++u)
                 local[u] = u < ne ? a.grp_ent[mm + u] : 0;
         } else {
         __syncthreads();
@@ -813,15 +825,15 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
             const int row = (tile * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR, lane = lane32 % LPR;
             const int ib0 = lane & (kBPS - 1), blk0 = lane / kBPS;
             const uint8_t* d = blob + a.tr[2] + (size_t) row * row_bytes_t<T>(a.n_ff);
-            float ad[NE];
+            float ad[N];
 #pragma unroll
-            for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
+            for (int i = 0; i < N; ++i) ad[i] = 0.0f;
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
                 Sub sd;
                 decode_window_b<T, packed_iq1>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
 #pragma unroll
-                for (int i = 0; i < NE; ++i)
+                for (int i = 0; i < N; ++i)
                     if (i < ne) {
                         const int4* hp = (const int4*) (a.hq + (size_t) (lean ? local[i] : es[i]) * a.n_ff + (size_t) kb * 32);
                         const int4 ha = hp[0], hb = hp[1];
@@ -829,12 +841,22 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
                     }
             }
 #pragma unroll
-            for (int i = 0; i < NE; ++i)
+            for (int i = 0; i < N; ++i)
                 if (i < ne) {
                     const float v = lanes_sum<RW>(ad[i]);
                     if (lane == 0) a.part[(size_t) (lean ? local[i] : es[i]) * a.n_embd + row] = v;
                 }
         }
+    };
+    if constexpr (exact) {
+        // Decode each weight block once for the two active rows. For odd counts the
+        // final row has a separate pass without testing/loading a second activation.
+        static_assert(lean && NE == 2);
+        int mm = m0;
+        for (; mm + 1 < m1; mm += 2) pass(mm, std::integral_constant<int, 2>{});
+        if (mm < m1) pass(mm, std::integral_constant<int, 1>{});
+    } else {
+        for (int mm = m0; mm < m1; mm += NE) pass(mm, std::integral_constant<int, NE>{});
     }
     }
 }
@@ -1492,30 +1514,35 @@ int resident_ctas() {   // (a static a kernel: the occupancy differs by the code
 // they share all the blocks, and a block loads its codebook once.  HIP: a block an item (the full grid).
 template <int T>
 inline int items_grid(int items, int resident) { return std::max(1, std::min(items, resident)); }
-template <int T, int NE, bool lean = false, bool packed_iq1 = false>
+template <int T, int NE, bool lean = false, bool packed_iq1 = false, bool exact = false>
 void launch_gu(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_ff / (kWarps * kGuRW);
     if constexpr (kPersist<T>)
-        strata_ds4_launch(gate_up_kernel<T, NE, kGuRW, lean, packed_iq1>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW, lean, packed_iq1>>()), kThreads, 0, s, a, groups);
+        strata_ds4_launch(gate_up_kernel<T, NE, kGuRW, lean, packed_iq1, exact>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW, lean, packed_iq1, exact>>()), kThreads, 0, s, a, groups);
     else
-        strata_ds4_launch(gate_up_kernel<T, NE, kGuRW, lean, packed_iq1>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+        strata_ds4_launch(gate_up_kernel<T, NE, kGuRW, lean, packed_iq1, exact>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
 }
-template <int T, int NE, bool lean = false, bool packed_iq1 = false>
+template <int T, int NE, bool lean = false, bool packed_iq1 = false, bool exact = false>
 void launch_dn(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_embd / (kWarps * kDnRW);
     if constexpr (kPersist<T>)
-        strata_ds4_launch(down_kernel<T, NE, kDnRW, lean, packed_iq1>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW, lean, packed_iq1>>()), kThreads, 0, s, a, groups);
+        strata_ds4_launch(down_kernel<T, NE, kDnRW, lean, packed_iq1, exact>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW, lean, packed_iq1, exact>>()), kThreads, 0, s, a, groups);
     else
-        strata_ds4_launch(down_kernel<T, NE, kDnRW, lean, packed_iq1>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+        strata_ds4_launch(down_kernel<T, NE, kDnRW, lean, packed_iq1, exact>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
 }
 template <int T>
 void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if constexpr (T == kQ1_0 || T == kIQ1_S) {
+        if (a.grp_ptr && a.pack == 4) return launch_gu<T, 2, true, (T == kIQ1_S), true>(a, groups, s);
+    }
+#endif
     if constexpr (T == kQ1_0 || T == kIQ1_S || T == kIQ1_M || T == kIQ2_XS || T == kIQ2_XXS) {
         if (a.grp_ptr && a.pack == 1) return launch_gu<T, 1, true>(a, groups, s);
         if constexpr (T == kIQ1_S) {
             if (a.grp_ptr && a.pack == 3) return launch_gu<T, 2, true, true>(a, groups, s);
         }
-        if (a.grp_ptr && (a.pack == 2 || a.pack == 3)) return launch_gu<T, 2, true>(a, groups, s);
+        if (a.grp_ptr && (a.pack == 2 || a.pack == 3 || a.pack == 4)) return launch_gu<T, 2, true>(a, groups, s);
     }
     if (ne <= 1) launch_gu<T, 1>(a, groups, s);
     else if (ne <= 4) launch_gu<T, 4>(a, groups, s);
@@ -1524,12 +1551,17 @@ void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if constexpr (T == kQ1_0 || T == kIQ1_S) {
+        if (a.grp_ptr && a.pack == 4) return launch_dn<T, 2, true, (T == kIQ1_S), true>(a, groups, s);
+    }
+#endif
     if constexpr (T == kQ1_0 || T == kIQ1_S || T == kIQ1_M || T == kIQ2_XS || T == kIQ2_XXS) {
         if (a.grp_ptr && a.pack == 1) return launch_dn<T, 1, true>(a, groups, s);
         if constexpr (T == kIQ1_S) {
             if (a.grp_ptr && a.pack == 3) return launch_dn<T, 2, true, true>(a, groups, s);
         }
-        if (a.grp_ptr && (a.pack == 2 || a.pack == 3)) return launch_dn<T, 2, true>(a, groups, s);
+        if (a.grp_ptr && (a.pack == 2 || a.pack == 3 || a.pack == 4)) return launch_dn<T, 2, true>(a, groups, s);
     }
     if (ne <= 1) launch_dn<T, 1>(a, groups, s);
     else if (ne <= 4) launch_dn<T, 4>(a, groups, s);

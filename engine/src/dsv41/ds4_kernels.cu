@@ -703,11 +703,18 @@ __global__ void __launch_bounds__(512) compress2_kernel(const float* __restrict_
         }
     }
 }
-__global__ void undo2_kernel(float* state, float* scores, const float* undo, int p0, int keep) {
+__device__ __forceinline__ void restore_pair(float* state, float* scores, const float* undo, int p0, int keep) {
     const int t = keep + blockIdx.x, e = threadIdx.x;
     const int to = ((p0 + t) & 1) * 512 + e;
     state[to] = undo[t * 512 + e];
     scores[to] = undo[(t + kWin) * 512 + e];
+}
+__global__ void undo2_kernel(float* state, float* scores, const float* undo, int p0, int keep) {
+    restore_pair(state, scores, undo, p0, keep);
+}
+__global__ void undo2_batch_kernel(const Undo2Batch b, int p0, int keep) {
+    const int i = blockIdx.y;
+    restore_pair(b.state[i], b.scores[i], b.undo[i], p0, keep);
 }
 
 // ---------------------------------------------------------------- per-query sizes
@@ -1602,7 +1609,9 @@ __global__ void __launch_bounds__(kThreads) markov_share_kernel(float* __restric
 // the share's argmax (the greedy sampler's rule: the larger value, on a tie the lower index) -> slot {value, v0 + i,
 // seq}, the seq last
 __global__ void __launch_bounds__(1024) argmax_share_kernel(const float* __restrict__ row, int vn, int v0,
-                                                           unsigned* slot, unsigned seq) {
+                                                           unsigned* slot, unsigned seq, int stride) {
+    row += (size_t) blockIdx.x * stride;
+    slot += (size_t) blockIdx.x * 4;
     __shared__ float sv[32];
     __shared__ int si[32];
     float bv = __int_as_float(0xff800000);
@@ -2112,7 +2121,12 @@ template<int Scheme>
 __global__ void __launch_bounds__(256) ar4_post_kernel(
     const float* __restrict__ x, const float* __restrict__ res, const float* __restrict__ post,
     const float* __restrict__ comb, float* __restrict__ out, int n4, float* rows, size_t stride,
-    unsigned* flags, int mi, int slot, int slots, unsigned seq) {
+    unsigned* flags, int mi, int slot, int slots, unsigned seq, const unsigned* base) {
+    if constexpr (Scheme == 2) {
+        // Runtime sequence and slot. Neither can be frozen at graph capture.
+        seq += *base;
+        slot = (int)(seq % (unsigned)slots);
+    }
     constexpr int width = 1280;
     int i = threadIdx.x, q = blockIdx.x * 256 + i;
     auto flag = [&](int m) { return flags + (((size_t)m * slots + slot) * kArBlocks + blockIdx.x) * 8; };
@@ -2763,6 +2777,10 @@ void compress2(const float* kv, const float* score, float* state, float* scores,
     else
         strata_ds4_launch(compress2_kernel<false>, blocks, 512, 0, s, kv, score, state, scores, p0, T, w, eps, latent, undo);
 }
+void undo2_batch(const Undo2Batch& b, int p0, int T, int keep, cudaStream_t s) {
+    if (keep < T && b.n > 0)
+        strata_ds4_launch(undo2_batch_kernel, dim3(std::min(2, T - keep), b.n), 512, 0, s, b, p0, keep);
+}
 void undo2(float* state, float* scores, const float* undo, int p0, int T, int keep, cudaStream_t s) {
     if (keep < T) strata_ds4_launch(undo2_kernel, std::min(2, T - keep), 512, 0, s, state, scores, undo, p0, keep);
 }
@@ -3045,8 +3063,11 @@ void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const in
 void markov_share(float* logits, const uint16_t* H, const uint16_t* erow, int vn, int R, cudaStream_t s) {
     strata_ds4_launch(markov_share_kernel, cdiv(vn, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, H, erow, vn, R);
 }
+void argmax_rows(const float* row, int vn, int v0, int stride, int T, unsigned* slots, cudaStream_t s) {
+    strata_ds4_launch(argmax_share_kernel, T, 1024, 0, s, row, vn, v0, slots, 1u, stride);
+}
 void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s) {
-    strata_ds4_launch(argmax_share_kernel, 1, 1024, 0, s, row, vn, v0, slot, seq);
+    strata_ds4_launch(argmax_share_kernel, 1, 1024, 0, s, row, vn, v0, slot, seq, 0);
 }
 void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow, int R,
                  cudaStream_t s) {
@@ -3134,14 +3155,24 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
     strata_ds4_launch(set_flag_kernel, 1, 1, 0, s, flag, v);
     win_submit(s);   // (the writer on another GPU waits for this acknowledgement before its next put - #384)
 }
+__global__ void write_window_seq(unsigned* base, unsigned seq) { *base = seq; }
+void set_window_seq(unsigned* base, unsigned seq, cudaStream_t s) {
+    strata_ds4_launch(write_window_seq, 1, 1, 0, s, base, seq);
+}
+void fused_post4_window(const float* x, const float* res, const float* post, const float* comb, float* out,
+                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s) {
+    const int grid = T == 1 ? 8 : T <= 3 ? 4 : T == 4 ? 8 : 12;
+    strata_ds4_launch(ar4_post_kernel<2>, grid, 256, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride,
+                      a.bflags, mi, 0, a.slots, offset, base);
+}
 void fused_post4(const float* x, const float* res, const float* post, const float* comb, float* out,
                  int T, const ArGroup& a, int mi, unsigned seq, bool prefetch, cudaStream_t s) {
     const int grid = T == 1 ? 8 : T <= 3 ? 4 : T == 4 ? 8 : 12;
     const int slot = (int)(seq % (unsigned)a.slots);
     if (prefetch)
-        strata_ds4_launch(ar4_post_kernel<1>, grid, 256, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride, a.bflags, mi, slot, a.slots, seq);
+        strata_ds4_launch(ar4_post_kernel<1>, grid, 256, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, nullptr);
     else
-        strata_ds4_launch(ar4_post_kernel<0>, grid, 256, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride, a.bflags, mi, slot, a.slots, seq);
+        strata_ds4_launch(ar4_post_kernel<0>, grid, 256, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, nullptr);
 }
 
 void split_norm4(const float* h, const float* prev, const float* w, int T, float eps, float* x,
