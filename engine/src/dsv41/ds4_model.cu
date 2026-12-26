@@ -720,15 +720,15 @@ std::vector<float> rope_freqs(int dim, int original, double base, double factor,
 
 // ------------------------------------------------------------------ devices, layers
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-// Each device worker owns its own instances. Capture only the stationary
-// FFN, never attention, communication counters, mailbox calls or host I/O.
-struct FfnGraph {
+// Per-worker stationary segments. Rotary positions, KV pointers, collectives
+// and the CPU routing mailbox stay outside graph capture.
+struct DecodeGraph {
     cudaGraphExec_t exec = nullptr;
     const float* input = nullptr;
     int mask = -1;
     bool disabled = false;
     template<class Launch>
-    bool run(cudaStream_t stream, const float* h, int mode, int device, int il, int rows,
+    bool run(cudaStream_t stream, const float* h, int mode, int device, int il, int rows, const char* part,
              Launch& launch, std::string& err) {
         if (disabled) return launch();
         if (input != h || mask != mode) {
@@ -755,16 +755,16 @@ struct FfnGraph {
             if (status != cudaSuccess) {
                 disabled = true;
                 cudaGetLastError();
-                std::fprintf(stderr,"ds4: FFN graph fallback GPU=%d layer=%d T=%d %s\n",
-                             device, il, rows, cudaGetErrorString(status));
+                std::fprintf(stderr,"ds4: %s graph fallback GPU=%d layer=%d T=%d %s\n",
+                             part, device, il, rows, cudaGetErrorString(status));
                 return launch();
             }
             if (il == 0)
-                std::fprintf(stderr,"ds4: FFN graph ready GPU=%d T=%d mask=%d\n", device, rows, mode);
+                std::fprintf(stderr,"ds4: %s graph ready GPU=%d T=%d mask=%d\n", part, device, rows, mode);
         }
         const auto status = cudaGraphLaunch(exec, stream);
         if (status == cudaSuccess) return true;
-        err = std::string("FFN graph launch: ") + cudaGetErrorString(status);
+        err = std::string(part) + " graph launch: " + cudaGetErrorString(status);
         return false;
     }
 };
@@ -772,8 +772,8 @@ struct FfnGraph {
 
 struct Dev {
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    std::map<std::pair<int,int>, FfnGraph> ffn_graphs;
-    unsigned long long graph_launches = 0;
+    std::map<std::pair<int,int>, DecodeGraph> decode_graphs;
+    unsigned long long graph_launches = 0, qkv_launches = 0;
 #endif
     int id = 0;
     cudaStream_t st = nullptr;
@@ -2259,10 +2259,10 @@ struct Model::Impl {
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        for (auto& d : devs) if (!d.ffn_graphs.empty()) {
+        for (auto& d : devs) if (!d.decode_graphs.empty()) {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
-            for (auto& item : d.ffn_graphs)
+            for (auto& item : d.decode_graphs)
                 if (item.second.exec) cudaGraphExecDestroy(item.second.exec);
             std::fprintf(stderr, "ds4: GPU=%d FFN graph launches=%llu\n", d.id, d.graph_launches);
         }
@@ -4281,7 +4281,7 @@ struct Model::Impl {
                 std::all_of(L.begin(), L.end(), [](const Layer& l) {
                     return l.n_exp > 0 && l.n_vram == l.n_exp && l.n_main == l.n_exp && l.vram_tab;
                 });
-            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 511;
+            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 8191;
             std::fprintf(stderr,"ds4: decode mask=%d resident=%d ahead=%d\n",decode_mask,(int)resident4,ahead_mode);
         }
 #endif
@@ -12494,7 +12494,9 @@ struct Model::Impl {
                     fi.pdst_stride = (long long) ik_rb();
                     finish(c.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
                 }
-                if (clen_max > 0 && !kv_only) {
+                if (!kv_only && clen_max <= g.ix_topk && all_blocks(clen_max)) {
+                    select_all(d, l, T, clen_max, c.topk, c.cand);
+                } else if (clen_max > 0 && !kv_only) {
                     if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
                                    1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), c.iw, 64, err))
                         return false;
@@ -14686,6 +14688,18 @@ struct Model::Impl {
         A.ik = l.ik_src >= 0 ? &q.ik[(size_t) l.ik_src] : nullptr;
         return A;
     }
+    // With no pruning, both topk passes return their indices in order.
+    // Preserve cache writes even when these queries need no index scores.
+    bool all_blocks(int n) const {
+        return (decode_mask & 512) && !dump_s && g.cand_blk > 0 && n > 0 &&
+               (n + g.cand_blk - 1) / g.cand_blk <= g.cand_topk;
+    }
+    void select_all(Dev& d, const Layer& l, int T, int n, int* tk, int* cd) {
+        iota_rows(tk, T, n, (int) topk_stride(), d.st);
+        if (l.cand_src)
+            iota_rows(cd, T, (n + g.cand_blk - 1) / g.cand_blk, (int) cand_stride(), d.st);
+    }
+
     // layer l's attention for T queries from position p0 of one conversation (A), rows r0 .. r0 + T - 1 of the
     // window's buffers: q (rotated already), the KV row, the compressor's rows, the indexer's inputs in, the
     // attention's output (rotated back) out - what layer() runs for a window, and for each row of a multi step
@@ -14792,7 +14806,9 @@ struct Model::Impl {
                                               (size_t) ng * ik_rb(), l.dev, err))
                         return false;
                 }
-                if (clen_max > 0) {
+                if (clen_max <= g.ix_topk && all_blocks(clen_max)) {
+                    select_all(d, l, T, clen_max, topk_r, cand_r);
+                } else if (clen_max > 0) {
                     if (!mv(d, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
                     Finish fi;
                     fi.rd = g.rd;
@@ -14823,11 +14839,13 @@ struct Model::Impl {
                             tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
                             tr.k[t] = lim.k[t];
                         }
-                        topk(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s);
+                        ((decode_mask & 2048) ? topk_warp : topk)(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s);
                     } else {
                         index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
                                     lim, d.scores, ss, s);
-                        if (l.cand_src) {
+                        if (l.cand_src && all_blocks(clen_max)) {
+                            iota_rows(cand_r, T, (clen_max + g.cand_blk - 1) / g.cand_blk, (int) cand_stride(), s);
+                        } else if (l.cand_src) {
                             Rows cr;
                             for (int t = 0; t < T; ++t) {
                                 cr.n[t] = lim.n[t];
@@ -14836,7 +14854,7 @@ struct Model::Impl {
                             cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_r,
                                         (int) cand_stride(), s);
                         }
-                        topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s);
+                        ((decode_mask & 2048) ? topk_warp : topk)(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s);
                     }
                 }
             }
@@ -15038,14 +15056,19 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (eg_rb + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
-                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * eg_rb, src + (size_t) t * per, (size_t) cols * eg_rb,
-                                   cudaMemcpyHostToDevice, s));
-            uint8_t* sc = d.eg_rows + (size_t) T * cols * eg_rb;
-            for (int t = 0; t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * eg_rb,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
-            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            if ((decode_mask & 4096) && !dump_s && !ds4_dbg("DS4_DBG_EG")) {
+                CK(cudaMemcpyAsync(d.eg_rows, src, (size_t) T * per, cudaMemcpyHostToDevice, s));
+                engram_dequant_tok(d.eg_rows, per, cols, T, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            } else {
+                for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+                    CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * eg_rb, src + (size_t) t * per, (size_t) cols * eg_rb,
+                                       cudaMemcpyHostToDevice, s));
+                uint8_t* sc = d.eg_rows + (size_t) T * cols * eg_rb;
+                for (int t = 0; t < T; ++t)
+                    CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * eg_rb,
+                                       (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+                engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            }
             dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * eg_rb);
             dump_sub(d, "eg_x", l.il, p0, T, d.eg_x, (size_t) T * cols * ehd * 4);
             if (ds4_dbg("DS4_DBG_EG")) {
@@ -15073,51 +15096,73 @@ struct Model::Impl {
         }
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
-        // attention
+        auto qkv = [&]() -> bool {
+            // attention
 #if defined(STRATA_METAL)
-        hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
-                     g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
+            hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
+                         g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
 #else
-        if (paired) {
-            hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
-            split_norm4(d.h, d.pre, l.attn_norm, T, g.eps, d.x, d.mix, l.hca_scale, l.hca_base,
-                        g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
-        } else
-        hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
-                     d.a_pre, d.a_post, d.a_comb, s);
+            if (paired) {
+                hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
+                split_norm4(d.h, d.pre, l.attn_norm, T, g.eps, d.x, d.mix, l.hca_scale, l.hca_base,
+                            g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
+            } else
+            hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
+                         d.a_pre, d.a_post, d.a_comb, s);
 #endif
-        dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
-        dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
-        dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
-        dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
-        if (!paired) hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
-        dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
-        dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
-        {
-            x3::MvJob j[4];
-            int nj = 0;
-            j[nj++] = job(l.wq_a, d.x, d.qr, T, D, g.q_lora);
-            j[nj++] = job(l.wkv, d.x, d.kvr, T, D, HD);
-            if (l.kv_src) j[nj++] = job(l.c_wkv, d.x, d.ckr, T, D, HD);
-            if (l.kv_src && l.ratio > 1) j[nj++] = job(l.c_wgate, d.x, d.cgr, T, D, HD);
-            if (!mv_n(d, j, nj, err)) return false;
-        }
-        dump_sub(d, "qr_raw", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
-        dump_sub(d, "kvr_raw", l.il, p0, T, d.kvr, (size_t) T * HD * 4);
-        Finish fq;
-        fq.w = l.q_norm;
-        fq.eps = g.eps;
-        finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
-        dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
+            dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
+            dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
+            dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
+            dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
+            if (!paired) hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+            dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
+            dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
+            {
+                x3::MvJob j[4];
+                int nj = 0;
+                j[nj++] = job(l.wq_a, d.x, d.qr, T, D, g.q_lora);
+                j[nj++] = job(l.wkv, d.x, d.kvr, T, D, HD);
+                if (l.kv_src) j[nj++] = job(l.c_wkv, d.x, d.ckr, T, D, HD);
+                if (l.kv_src && l.ratio > 1) j[nj++] = job(l.c_wgate, d.x, d.cgr, T, D, HD);
+                if (!mv_n(d, j, nj, err)) return false;
+            }
+            dump_sub(d, "qr_raw", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
+            dump_sub(d, "kvr_raw", l.il, p0, T, d.kvr, (size_t) T * HD * 4);
+            Finish fq;
+            fq.w = l.q_norm;
+            fq.eps = g.eps;
+            finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+            dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
+            if (NHL > 0 && !mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
+            return true;
+        };
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if ((decode_mask & 1024) && wp.resident_route && paired && !wp.vl && !l.mtp &&
+            !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2")) {
+            // Negative keys separate the input projections from the FFN for this layer.
+            auto& entry = d.decode_graphs[{-1 - l.il, T}];
+            if (!entry.run(s, d.h, 1024, d.id, l.il, T, "QKV", qkv, err)) return false;
+            if (entry.exec && ++d.qkv_launches == 256)
+                std::fprintf(stderr, "ds4: GPU=%d QKV graph replay confirmed\n", d.id);
+        } else
+#endif
+        if (!qkv()) return false;
         if (NHL > 0) {
-            if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) p0;
             fr.vpp = NHL;
             fr.freqs = freqs;
             if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
-            else
+            else if (decode_mask & 4096) {
+                // One launch per run of consecutive rotary positions, independent of slot ownership.
+                for (int t = 0, end; t < T; t = end) {
+                    end = t + 1;
+                    while (end < T && wp.rpos[end] == wp.rpos[end - 1] + 1) ++end;
+                    fr.pos = (int) wp.rpos[t];
+                    finish(d.q + (size_t) t * HQ, (end - t) * NHL, HD, HD, fr, s);
+                }
+            } else
                 for (int t = 0; t < T; ++t) {   // (--parallel: each row by its own position)
                     fr.pos = (int) wp.rpos[t];
                     finish(d.q + (size_t) t * HQ, NHL, HD, HD, fr, s);
@@ -15302,8 +15347,8 @@ struct Model::Impl {
         };
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         if ((tune & 32) && !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2")) {
-            auto& entry = d.ffn_graphs[{l.il, T}];
-            if (!entry.run(s, d.h, tune, d.id, l.il, T, ffn, err)) return false;
+            auto& entry = d.decode_graphs[{l.il, T}];
+            if (!entry.run(s, d.h, tune & 511, d.id, l.il, T, "FFN", ffn, err)) return false;
             if (entry.exec && ++d.graph_launches == 256)
                 std::fprintf(stderr, "ds4: GPU=%d FFN graph replay confirmed\n",d.id);
         } else

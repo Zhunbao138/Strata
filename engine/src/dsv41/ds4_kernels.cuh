@@ -139,6 +139,9 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k).  r.k[t] >= r.n[t] takes them all.
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
           int* out, int out_stride, cudaStream_t s);
+/// Same selection and tie order, parallel radix rank search on CUDA.
+void topk_warp(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
+          int* out, int out_stride, cudaStream_t s);
 /// Level one of the candidate pre-filter, row t: block b's score = the max over its blk positions of the r.n[t] the
 /// query sees; the block of its newest position is pinned; the top r.k[t] blocks -> out[t] (bm: scratch rows bm_stride).
 void cand_blocks(const float* score, long long stride, int T, const Rows& r, int blk, float* bm, long long bm_stride,

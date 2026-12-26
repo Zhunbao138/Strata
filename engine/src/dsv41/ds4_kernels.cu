@@ -746,10 +746,17 @@ __device__ __forceinline__ uint32_t ord_key(float f) {
 }
 
 // a block a row: the k-th largest key by four 8-bit radix passes, then everything above it and enough of its ties
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+template <bool WarpRadix>
+#endif
 __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ vals, long long stride, Rows r,
                                                     const int* __restrict__ cand, int cand_stride, int blk,
                                                     int* __restrict__ out, int out_stride) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    __shared__ __align__(16) unsigned hist[256];
+#else
     __shared__ unsigned hist[256];
+#endif
     __shared__ uint32_t prefix_s, mask_s;
     __shared__ int remaining_s;
     __shared__ int cnt_gt, cnt_eq;
@@ -781,6 +788,46 @@ __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ va
             if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 0xffu], 1u);
         }
         __syncthreads();
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        // Each lane owns eight adjacent bins, in descending order from lane 0.
+        // The inclusive scan locates the unique group containing the desired rank.
+        if (WarpRadix && k > 0) {
+            if (threadIdx.x < 32) {
+                const int lane0 = threadIdx.x;
+                const int first = 255 - 8 * lane0;
+                const auto* v = reinterpret_cast<const uint4*>(hist + first - 7);
+                const uint4 lo = v[0], hi = v[1];
+                const int bins[8] = {(int) hi.w, (int) hi.z, (int) hi.y, (int) hi.x,
+                                     (int) lo.w, (int) lo.z, (int) lo.y, (int) lo.x};
+                int sum = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) sum += bins[j];
+                int cum = sum;
+#pragma unroll
+                for (int offset = 1; offset < 32; offset <<= 1) {
+                    const int prev = __shfl_up_sync(0xffffffffu, cum, offset);
+                    if (lane0 >= offset) cum += prev;
+                }
+                const int rem = remaining_s;
+                __syncwarp();   // every lane must read the old rank before its owner updates it
+                int rank = rem - (cum - sum);
+                if (rank > 0 && rank <= sum) {
+                    int digit = first, next_rank = rank;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        if (rank > 0) {
+                            digit = first - j;
+                            next_rank = rank;
+                        }
+                        rank -= bins[j];
+                    }
+                    prefix_s = prefix | ((uint32_t) digit << shift);
+                    mask_s = mask | (0xffu << shift);
+                    remaining_s = next_rank;
+                }
+            }
+        } else
+#endif
         if (threadIdx.x == 0) {
             const int rem = remaining_s;
             int cum = 0;
@@ -2661,7 +2708,20 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
     // topk_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::topk(vals, stride, T, &r, cand, cand_stride, blk, out, out_stride)) return;
 #endif
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    strata_ds4_launch(topk_kernel<false>, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, out, out_stride);
+#else
     strata_ds4_launch(topk_kernel, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, out, out_stride);
+#endif
+}
+
+void topk_warp(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
+          int* out, int out_stride, cudaStream_t s) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    strata_ds4_launch(topk_kernel<true>, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, out, out_stride);
+#else
+    topk(vals, stride, T, r, cand, cand_stride, blk, out, out_stride, s);
+#endif
 }
 
 void cand_blocks(const float* score, long long stride, int T, const Rows& r, int blk, float* bm, long long bm_stride,
