@@ -393,7 +393,8 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         tl_gate(true);
         const double rt0 = rt_now();
         const unsigned long long rs0 = rt_seq();
-        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter)) return false;
+        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter,
+                     std::min(room - 1, g_spec_depth))) return false;
         g_rt.draft += rt_now() - rt0;
         tl_gate(false);
         g_rt.draft_d += rt_seq() - rs0;
@@ -1811,7 +1812,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (nd > 1 && m.can_draft_multi(dsv.data(), nd)) {
                 std::vector<std::vector<int>> dd;
                 std::vector<std::vector<float>> cc;
-                failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err);
+                failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err,
+                                        std::min(share - 1, g_spec_depth));
                 for (int j = 0; j < nd && !failed; ++j) {
                     drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
                     confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
@@ -1820,7 +1822,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 for (int j = 0; j < nd && !failed; ++j) {
                     bind(dsv[(size_t) j]);
                     failed = !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]], confs[(size_t) dix[(size_t) j]],
-                                      err);
+                                      err, 0.0f, 1.0f, 0, 0.0f, 0, 0,
+                                      std::min(rooms[(size_t) dix[(size_t) j]] - 1, g_spec_depth));
                 }
             for (int i = 0; i < nn && !failed; ++i) {
                 if (!tried[(size_t) i]) continue;

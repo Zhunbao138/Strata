@@ -112,6 +112,9 @@ void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStre
 /// The ratio-r compressor over a window: token t (position p0 + t) takes slot (p0 + t) % r of the state; each token that
 /// completes a group writes the group's pooled latent (softmax over the slots, per value, then rmsnorm(w)) to the next
 /// row of latent.
+void compress2(const float* kv, const float* score, float* state, float* scores, int p0, int T, const float* w,
+               float eps, float* latent, float* undo, cudaStream_t s);
+void undo2(float* state, float* scores, const float* undo, int p0, int T, int keep, cudaStream_t s);
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
                   int d, const float* w, float eps, float* latent, cudaStream_t s);
 
@@ -132,6 +135,9 @@ struct Rows {
 /// with candidates p = cand[t][i / blk] * blk + i % blk for i < lim.k[t] * blk; positions >= lim.n[t] (or past the
 /// query's candidates) -> -inf.  q rows heads * hd apart, w rows 64, cand rows cand_stride, out rows out_stride; the keys
 /// k rows of format kfmt (the cache's kKvFp4p, or kKvBf16).
+void index_score32(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
+                 int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
+                 int kfmt = kKvFp4p);
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p);
@@ -166,6 +172,10 @@ struct AttnRows {
     long long p0 = 0;
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
+                 const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
+                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
+/// CUDA packed prefill with shared-row reuse. Other paths fall back to sparse_attn.
+void sparse_attn_packed_fast(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
 /// The window buffer: ext[r] = ring[(p0 - n + r) % n] for the n rows before p0 (zeros before position 0); afterwards
@@ -320,6 +330,7 @@ struct ArGroup {
     float* sums = nullptr;
     unsigned* bflags = nullptr;
     bool tuned = false;
+    bool prefetch4 = false;
 };
 constexpr int kArBlocks = 64;
 void fused_post4(const float* x, const float* res, const float* post, const float* comb, float* out,

@@ -4281,7 +4281,7 @@ struct Model::Impl {
                 std::all_of(L.begin(), L.end(), [](const Layer& l) {
                     return l.n_exp > 0 && l.n_vram == l.n_exp && l.n_main == l.n_exp && l.vram_tab;
                 });
-            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 8191;
+            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 262143;
             std::fprintf(stderr,"ds4: decode mask=%d resident=%d ahead=%d\n",decode_mask,(int)resident4,ahead_mode);
         }
 #endif
@@ -5750,7 +5750,7 @@ struct Model::Impl {
                     if (th->dtype == "BF16")
                         for (uint16_t& h : rows) h = strata::kernels::f16_from_f32(bf16_to_f32(h));
                     if (!dalloc(d, d.mk_share, rows.size(), err, acct) || !dalloc(d, d.mk_erow, (size_t) R, err) ||
-                        !dalloc(d, d.mk_ints, (size_t) kWin + 2, err))
+                        !dalloc(d, d.mk_ints, (size_t) 2 * kWin, err))
                         return false;
                     CK(cudaMemcpy(d.mk_share, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice));
                 }
@@ -11725,7 +11725,16 @@ struct Model::Impl {
     // and each block's wkv / kv_norm / rope / FP8, for the positions the trunk kept.  draft() runs the block [y, noise x
     // (block - 1)] at positions pos .. through the blocks (each query attending to the ring and to the whole block),
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
-    bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
+    bool fast_draft() const {
+        return (decode_mask & 65536) && resident4 && par && dump_d == nullptr;
+    }
+    bool local_window_taps() const {
+        return fast_draft() && !g.d_targets.empty() && g.d_targets.size() * kWin <= (size_t) tap_cap &&
+               std::all_of(g.d_targets.begin(), g.d_targets.end(), [&](int il) {
+                   return il >= 0 && il < g.nl && L[(size_t) il].dev == d_dev;
+               });
+    }
+    bool seed_drafter(int64_t p0, int n, int row0, std::string& err, bool chunk_taps = false) {
         if (g.n_mtp == 0 || n <= 0) return true;
         if (n > kWin * kPicks) {
             err = "seeding the drafter with " + std::to_string(n) + " rows";
@@ -11747,9 +11756,13 @@ struct Model::Impl {
         }
         for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
             const int na = std::min(kWin, n - a);
-            CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
-                               cudaMemcpyHostToDevice, d.st));
-            if (!mv(d, {job(d_main_proj, d.xe, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
+            const size_t offset = (size_t) (row0 + a) * nt * D;
+            float* x = d.xe;
+            if (!chunk_taps && local_window_taps()) x = d.tap + offset;
+            else {
+                CK(cudaMemcpyAsync(x, h_taps + offset, (size_t) na * nt * D * 4, cudaMemcpyHostToDevice, d.st));
+            }
+            if (!mv(d, {job(d_main_proj, x, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
         }
         CK(cudaEventRecord(ev_seed, d.st));
         Finish fm;
@@ -11782,7 +11795,7 @@ struct Model::Impl {
     }
 
     bool draft(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, float temperature, float top_p,
-               int top_k, float min_p, uint64_t seed, uint64_t counter) {
+               int top_k, float min_p, uint64_t seed, uint64_t counter, int useful) {
         const double t0 = now_ms();
         // (with penalties the drafts are the drafter's argmax: its own draws know no history - verify() is as exact)
         drafts_q = temperature > 0.0f && sample_drafts && pen_n <= 0;
@@ -11792,7 +11805,7 @@ struct Model::Impl {
         dq_min_p = min_p;
         dq_seed = seed;
         dq_counter = counter;
-        const bool ok = draft_(y, out, conf, err);
+        const bool ok = draft_(y, out, conf, err, useful);
         if (!ok) drafts_q = false;
         if (max_drafts > 0 && (int) out.size() > max_drafts) {
             out.resize((size_t) max_drafts);
@@ -11802,7 +11815,14 @@ struct Model::Impl {
         ++st.drafts_rounds;
         return ok;
     }
-    bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err) {
+    // The block has bidirectional attention. Keep the full block and projection shapes.
+    // Only the causal Markov chain and the per-token confidences have a disposable suffix.
+    int draft_prefix(int T, int useful) const {
+        if (!fast_draft()) return T;
+        if (max_drafts > 0) T = std::min(T, max_drafts);
+        return useful > 0 ? std::min(T, useful) : T;
+    }
+    bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, int useful) {
         out.clear();
         conf.clear();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
@@ -11870,6 +11890,7 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
+        const int K = draft_prefix(T, useful);
         const bool mk = mk_split && !drafts_q;   // (sampled drafts: the lead's whole rows, gathered)
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
@@ -11883,7 +11904,7 @@ struct Model::Impl {
             fn.w = e.d_norm;
             fn.eps = g.eps;
             finish(e.ao, T, D, D, fn, e.st);
-            if (!head_share(e, m, e.ao, T, err, !mk)) return false;
+            if (!head_share(e, m, e.ao, T, err, !mk, K)) return false;
         }
         h_idx[0] = y;
         if (mk) {
@@ -11898,7 +11919,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st));
                 CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) y * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st));
             }
-            for (int i = 0; i < T; ++i)
+            for (int i = 0; i < K; ++i)
                 for (int m = 0; m < nm; ++m) {
                     Dev& e = devs[(size_t) hg[(size_t) m]];
                     cudaSetDevice(e.id);
@@ -11922,7 +11943,7 @@ struct Model::Impl {
                 sp.min_p = dq_min_p;
                 sp.seed = dq_seed;
             }
-            for (int i = 0; i < T; ++i) {   // the markov bias of the token before, then that position's draft
+            for (int i = 0; i < K; ++i) {   // the markov bias of the token before, then that position's draft
                 if (d_mk_head_q8 != nullptr) markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
                 else markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
                 if (drafts_q) {
@@ -11932,17 +11953,17 @@ struct Model::Impl {
                     strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
             }
         }
-        confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
+        confidence(hd.x, d_mk_embed, d_ints, d_conf, K, D, R, d_confv, hd.st);
         int tok[kWin + 1];
         float cf[kWin];
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
-        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (K + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) K * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaStreamSynchronize(hd.st));
-        for (int i = 0; i <= T; ++i) tok[i] = h_idx[i];
-        for (int i = 0; i < T; ++i) cf[i] = h_w[i];
+        for (int i = 0; i <= K; ++i) tok[i] = h_idx[i];
+        for (int i = 0; i < K; ++i) cf[i] = h_w[i];
         if (dump_d != nullptr) {   // 'D', the block's position, y, T, then the drafts, their confidences, the hidden
             std::vector<float> xs((size_t) T * D);   // rows before the final norm; then each block's ring and stream
             CK(cudaMemcpy(xs.data(), hd.x, xs.size() * 4, cudaMemcpyDeviceToHost));
@@ -11960,7 +11981,7 @@ struct Model::Impl {
             std::fflush(dump_d);
             cudaSetDevice(hd.id);
         }
-        for (int i = 0; i < T; ++i) {
+        for (int i = 0; i < K; ++i) {
             out.push_back(tok[i + 1]);
             conf.push_back(cf[i]);
         }
@@ -11973,9 +11994,13 @@ struct Model::Impl {
     // rows, a run a conversation) - and the trunk's head for all of them; then each conversation's markov chain and
     // confidences, as draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself
     // is not used here: one conversation drafts exactly as before.
+    int draft_batch_size(int n) const {
+        return fast_draft() && n == 4 && g.d_block > kWin / 4 ? 2 : n;
+    }
     bool can_draft_multi(const int* sv, int n) const {
-        const int T = g.d_block;
-        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 || dump_d != nullptr)
+        const int T = g.d_block, batch = draft_batch_size(n);
+        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || batch * T > kWin ||
+            batch * (T + 1) > (fast_draft() ? 2 * kWin : kWin + 2) || dump_d != nullptr)
             return false;
         for (int c = 0; c < n; ++c) {
             if (sv[c] < 0 || sv[c] >= (int) sqs.size() || seq_pos(sv[c]) + T > o.max_context) return false;
@@ -11985,7 +12010,7 @@ struct Model::Impl {
         return true;
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                     std::vector<std::vector<float>>& conf, std::string& err) {
+                     std::vector<std::vector<float>>& conf, std::string& err, int useful) {
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
         if (!can_draft_multi(sv, n)) {
@@ -11995,7 +12020,11 @@ struct Model::Impl {
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err);
+        // Four five-token blocks exceed kWin. Two independent pairs still fit.
+        const int batch = draft_batch_size(n);
+        bool ok = true;
+        for (int first = 0; ok && first < n; first += batch)
+            ok = draft_multi_(sv + first, ys + first, batch, out, conf, err, first, useful);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -12007,7 +12036,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err) {
+                      std::vector<std::vector<float>>& conf, std::string& err, int first, int useful) {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
@@ -12067,6 +12096,7 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
+        const int K = draft_prefix(T, useful);
         const bool mk = mk_split;
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
@@ -12080,10 +12110,10 @@ struct Model::Impl {
             fn.w = e.d_norm;
             fn.eps = g.eps;
             finish(e.ao, NR, D, D, fn, e.st);
-            if (!head_share(e, m, e.ao, NR, err, !mk)) return false;
+            if (!head_share(e, m, e.ao, NR, err, !mk, (n - 1) * T + K)) return false;
         }
         // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
-        const int W = T + 1;
+        const int W = K + 1;
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global argmax)
             const int nm = (int) hg.size();
@@ -12096,7 +12126,7 @@ struct Model::Impl {
                     CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2, cudaMemcpyHostToDevice,
                                        e.st));
                 }
-                for (int i = 0; i < T; ++i) {
+                for (int i = 0; i < K; ++i) {
                     const int r = c * T + i;
                     for (int m = 0; m < nm; ++m) {
                         Dev& e = devs[(size_t) hg[(size_t) m]];
@@ -12116,7 +12146,7 @@ struct Model::Impl {
             sp.greedy = true;
             sp.temperature = 0.0f;
             for (int c = 0; c < n; ++c)
-                for (int i = 0; i < T; ++i) {
+                for (int i = 0; i < K; ++i) {
                     float* row = hd.logits + (size_t) (c * T + i) * V;
                     int* ic = d_ints + (size_t) c * W;
                     if (d_mk_head_q8 != nullptr) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
@@ -12125,18 +12155,18 @@ struct Model::Impl {
                 }
         }
         for (int c = 0; c < n; ++c)
-            confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
+            confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, K, D, R, d_confv + (size_t) c * K,
                        hd.st);
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
         CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) n * K * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaStreamSynchronize(hd.st));
         for (int c = 0; c < n; ++c)
-            for (int i = 0; i < T; ++i) {
-                out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
-                conf[(size_t) c].push_back(h_w[(size_t) c * T + i]);
+            for (int i = 0; i < K; ++i) {
+                out[(size_t) first + c].push_back(h_idx[(size_t) c * W + i + 1]);
+                conf[(size_t) first + c].push_back(h_w[(size_t) c * K + i]);
             }
         return true;
     }
@@ -12335,6 +12365,10 @@ struct Model::Impl {
                 Dev& d = devs[(size_t) l.dev];
                 if (l.c_snap != nullptr) {
                     cudaSetDevice(d.id);
+                    if ((decode_mask & 131072) && l.ratio == 2 && g.hd == 512) {
+                        undo2(l.c_kv, l.c_score, l.c_rows, (int) p0, T, keep, d.st);
+                        continue;
+                    }
                     const size_t ns = (size_t) l.ratio * g.hd * 4;
                     cudaMemcpyAsync(l.c_kv, l.c_snap, ns, cudaMemcpyDeviceToDevice, d.st);
                     cudaMemcpyAsync(l.c_score, l.c_snap + (size_t) l.ratio * g.hd, ns, cudaMemcpyDeviceToDevice, d.st);
@@ -12371,7 +12405,8 @@ struct Model::Impl {
         prof_mark(d, 0);
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
-        const ArGroup& ab = groups[(size_t) L0.grp].arb;
+        ArGroup ab = groups[(size_t) L0.grp].arb;
+        ab.prefetch4 = (decode_mask & 32768) != 0;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         // Engram, in slabs of 256 tokens
         if (l.eg >= 0) {
@@ -12473,7 +12508,10 @@ struct Model::Impl {
                             CK(cudaMemcpyAsync(ssc + (size_t) sl * HD, sc, (size_t) HD * 4, cudaMemcpyDeviceToDevice, s));
                         }
                     }
-                    compress_win(c.ckr, c.cgr, l.c_kv, l.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, c.latent, s);
+                    if ((decode_mask & 8192) && R == 2 && T >= 16 && HD == 512)
+                        compress2(c.ckr, c.cgr, l.c_kv, l.c_score, (int) p0, T, l.c_norm, g.eps, c.latent, nullptr, s);
+                    else
+                        compress_win(c.ckr, c.cgr, l.c_kv, l.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, c.latent, s);
                 }
             }
             const int clen_max = (int) ((p0 + T) / R);
@@ -12528,21 +12566,23 @@ struct Model::Impl {
                         if (l.uses_cand && (nlast + g.cand_blk - 1) / g.cand_blk > g.cand_topk) {
                             Rows cl = lim;
                             cl.gen = 2;
-                            index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, g.cand_topk * g.cand_blk,
-                                        cd, (int) cand_stride(), g.cand_blk, cl, c.scores, ss, s);
+                            ((decode_mask & 8192) ? index_score32 : index_score)(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, g.cand_topk * g.cand_blk,
+                                        cd, (int) cand_stride(), g.cand_blk, cl, c.scores, ss, s, kKvFp4p);
                             Rows tr = lim;
                             tr.gen = 3;
-                            topk(c.scores, ss, na, tr, cd, (int) cand_stride(), g.cand_blk, tk, (int) topk_stride(), s);
+                            ((decode_mask & 8192) ? topk_warp : topk)(c.scores, ss, na, tr, cd, (int) cand_stride(), g.cand_blk, tk, (int) topk_stride(), s);
                         } else {
-                            index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, nlast, nullptr, 0, 1,
-                                        lim, c.scores, ss, s);
-                            if (l.cand_src) {
+                            ((decode_mask & 8192) ? index_score32 : index_score)(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, nlast, nullptr, 0, 1,
+                                        lim, c.scores, ss, s, kKvFp4p);
+                            if ((decode_mask & 8192) && l.cand_src && all_blocks(nlast)) {
+                                iota_rows(cd, na, (nlast + g.cand_blk - 1) / g.cand_blk, (int) cand_stride(), s);
+                            } else if (l.cand_src) {
                                 Rows cr = lim;
                                 cr.kcap = g.cand_topk;
                                 cand_blocks(c.scores, ss, na, cr, g.cand_blk, c.bm, (long long) bm_stride(), cd,
                                             (int) cand_stride(), s);
                             }
-                            topk(c.scores, ss, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
+                            ((decode_mask & 8192) ? topk_warp : topk)(c.scores, ss, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
                         }
                     }
                 }
@@ -12602,7 +12642,8 @@ struct Model::Impl {
             ar.win = g.win;
             ar.R = l.ratio;
             ar.kcap = g.ix_topk;
-            sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
+            const auto prefill_attn = (decode_mask & 16384) ? sparse_attn_packed_fast : sparse_attn;
+            prefill_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
                         na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, 0, &d.attn_scr);   // (a short last slab)
             prof_mark(d, 9);
             if (a0 == 0 && na == T) dump_sub(d, "o", l.il, p0, T, c.o, (size_t) T * HQ * 4);
@@ -12653,6 +12694,11 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
+        // In the resident TP4 path, only the route bounds are needed by the host.
+        // d.ev is this worker's routing event. All consumers of acc stay on s.
+        const bool bounds_only = ab.prefetch4 && ab.tuned && resident4 && nm == 4 && !c.flow &&
+                                 L0.host_list.empty() && !dump_r && !pred_f && !xin_f;
+        if (bounds_only) CK(cudaEventRecord(d.ev, s));
         prof_mark(d, 10);
         // the shared expert into acc while the host waits for the bounds
         if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
@@ -12671,7 +12717,7 @@ struct Model::Impl {
                 if (!flow_pump(c, err)) return false;
                 std::this_thread::yield();
             }
-        CK(cudaStreamSynchronize(s));
+        CK(bounds_only ? cudaEventSynchronize(d.ev) : cudaStreamSynchronize(s));
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
         if (dump_r != nullptr && mi == 0) {
             const size_t nk = (size_t) T * l.k_exp, np = (size_t) T * kPicks;
@@ -14189,7 +14235,7 @@ struct Model::Impl {
         warm_after(took);
         // (the drafter seeded from the run's last rows - when they went through every layer: not after a yield)
         const int nr = std::min({T_last, tap_cap, a > 0 ? n - a : n});   // (the rows that went through every layer)
-        if (took == n && !seed_drafter(pos - nr, nr, 0, err)) return false;
+        if (took == n && !seed_drafter(pos - nr, nr, 0, err, true)) return false;
         if (took < n) return true;   // (a yield: no restore point reached, no checkpoint kept)
         // feed_marks' restore points in the run, in order, as mark() keeps them; then feed_mark's checkpoint `snap_slot` -
         // each from what the layers kept of it
@@ -14283,7 +14329,7 @@ struct Model::Impl {
     // logits (columns [v0, v0 + vn), head_cols); the lead gathers the others' into d.logits (rows V apart) - two
     // slots by seq (Vmax apart, the widest share's), a member reusing one once the lead acknowledged it.  gather
     // false: each member keeps its share (the drafter's markov steps over the group, mk_split)
-    bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true) {
+    bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true, int needed = 0) {
         const int V = g.vocab, D = g.dim, nm = head_nm();
         int v0 = 0, vn = 0, Vmax = 0, z = 0;
         head_cols(nm, mi, v0, vn);
@@ -14304,8 +14350,12 @@ struct Model::Impl {
 #endif
                                                                                    )
                                         : std::max(1, x3::mv_cols(d.head));
+        // Skip whole unused passes only. Keep the original job width even if the last
+        // retained pass has extra rows, so its matvec dispatch and reduction order stay unchanged.
+        const int original_rows = rows;
+        if (needed > 0) rows = std::min(needed, rows);
         for (int c = 0; c < rows; c += per)
-            if (!mv(d, {job(d.head, xn + (size_t) c * D, out + (size_t) c * ld, std::min(per, rows - c), D, ld)}, err))
+            if (!mv(d, {job(d.head, xn + (size_t) c * D, out + (size_t) c * ld, std::min(per, original_rows - c), D, ld)}, err))
                 return false;
         if (nm == 1 || !gather) return true;
         const unsigned seq = ++d.head_seq;
@@ -14362,6 +14412,11 @@ struct Model::Impl {
         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
         const int D = g.dim;
         cudaSetDevice(d.id);
+        if (local_window_taps()) {
+            // The group leader also seeds on this stream. Use the same row layout as h_taps.
+            hc_mean(d.h, T, g.hc, D, d.tap + j * D, nt * D, d.st);
+            return true;
+        }
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
         if (wait) CK(cudaStreamWaitEvent(d.st, ev_seed, 0));
         CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
@@ -14766,16 +14821,21 @@ struct Model::Impl {
                     finish(ckr, T, HD, HD, fc, s);
                     CK(cudaMemcpyAsync(d.latent, ckr, (size_t) T * HD * 4, cudaMemcpyDeviceToDevice, s));
                 } else {
-                    if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
-                        const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
-                        float* sn = l.c_snap + (size_t) snap * 2 * R * HD;
-                        float* rows = l.c_rows + (size_t) r0 * HD;
-                        CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
-                        CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
-                        CK(cudaMemcpyAsync(rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
-                        CK(cudaMemcpyAsync(rows + (size_t) kWin * HD, cgr, nr, cudaMemcpyDeviceToDevice, s));
+                    if ((decode_mask & 131072) && spec_win && l.c_snap && R == 2 && HD == 512) {
+                        compress2(ckr, cgr, A.c_kv, A.c_score, (int) p0, T, l.c_norm, g.eps, d.latent,
+                                  l.c_rows + (size_t) r0 * HD, s);
+                    } else {
+                        if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
+                            const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
+                            float* sn = l.c_snap + (size_t) snap * 2 * R * HD;
+                            float* rows = l.c_rows + (size_t) r0 * HD;
+                            CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
+                            CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                            CK(cudaMemcpyAsync(rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
+                            CK(cudaMemcpyAsync(rows + (size_t) kWin * HD, cgr, nr, cudaMemcpyDeviceToDevice, s));
+                        }
+                        compress_win(ckr, cgr, A.c_kv, A.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s);
                     }
-                    compress_win(ckr, cgr, A.c_kv, A.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s);
                     dump_sub(d, "ckr", l.il, p0, T, ckr, (size_t) T * HD * 4);
                     dump_sub(d, "cgr", l.il, p0, T, cgr, (size_t) T * HD * 4);
                 }
@@ -14832,8 +14892,8 @@ struct Model::Impl {
                             cl.k[t] = wp.cand[l.il][r0 + t];
                             nmax = std::max(nmax, wp.cand[l.il][r0 + t] * g.cand_blk);
                         }
-                        index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
-                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
+                        ((decode_mask & 8192) ? index_score32 : index_score)(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
+                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s, kKvFp4p);
                         Rows tr;
                         for (int t = 0; t < T; ++t) {
                             tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
@@ -14841,8 +14901,8 @@ struct Model::Impl {
                         }
                         ((decode_mask & 2048) ? topk_warp : topk)(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s);
                     } else {
-                        index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
-                                    lim, d.scores, ss, s);
+                        ((decode_mask & 8192) ? index_score32 : index_score)(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
+                                    lim, d.scores, ss, s, kKvFp4p);
                         if (l.cand_src && all_blocks(clen_max)) {
                             iota_rows(cand_r, T, (clen_max + g.cand_blk - 1) / g.cand_blk, (int) cand_stride(), s);
                         } else if (l.cand_src) {
@@ -15000,7 +15060,8 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
-        const ArGroup& ag = groups[(size_t) L0.grp].ar;
+        ArGroup ag = groups[(size_t) L0.grp].ar;
+        ag.prefetch4 = (decode_mask & 32768) != 0;
         const bool fusion = (decode_mask & 1) && nm == 4 && T <= 6 && ag.tuned && ag.slots >= 2;
         const bool paired = (decode_mask & 4) && wp.async;
         auto reduce_post = [&](float* values, const float* post, const float* comb) {
@@ -15978,6 +16039,10 @@ struct Model::Impl {
                     const float* rows = l.c_rows + (size_t) r.r0 * g.hd;
                     const size_t ns = (size_t) R * g.hd * 4;
                     cudaSetDevice(d.id);
+                    if ((decode_mask & 131072) && R == 2 && g.hd == 512) {
+                        undo2(q.c_kv[k], q.c_score[k], rows, (int) r.p0, r.n, keep, d.st);
+                        continue;
+                    }
                     cudaMemcpyAsync(q.c_kv[k], sn, ns, cudaMemcpyDeviceToDevice, d.st);
                     cudaMemcpyAsync(q.c_score[k], sn + (size_t) R * g.hd, ns, cudaMemcpyDeviceToDevice, d.st);
                     compress_win(rows, rows + (size_t) kWin * g.hd, q.c_kv[k], q.c_score[k], R, (int) r.p0, keep, g.hd,
@@ -16206,8 +16271,8 @@ void Model::set_images(std::vector<Image> images) {
 int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
 bool Model::gpus_are_gfx12() const { return p_->rdna4(); }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
-                  float mp, uint64_t seed, uint64_t counter) {
-    return p_->draft(y, d, c, err, t, tp, tk, mp, seed, counter);
+                  float mp, uint64_t seed, uint64_t counter, int useful) {
+    return p_->draft(y, d, c, err, t, tp, tk, mp, seed, counter, useful);
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
                    int& accepted, int& next, std::string& err) {
@@ -16233,8 +16298,8 @@ bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* 
 }
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
-                        std::vector<std::vector<float>>& c, std::string& err) {
-    return p_->draft_multi(seqs, ys, n, d, c, err);
+                        std::vector<std::vector<float>>& c, std::string& err, int useful) {
+    return p_->draft_multi(seqs, ys, n, d, c, err, useful);
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {

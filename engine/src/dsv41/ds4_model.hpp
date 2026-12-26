@@ -173,7 +173,7 @@ public:
     /// every GPU the engine uses is a gfx1200 / gfx1201 (RDNA4: R9700, RX 9000) in a HIP build, false anywhere else (decided once)
     bool gpus_are_gfx12() const;
     bool draft(int y, std::vector<int>& drafts, std::vector<float>& conf, std::string& err, float temperature = 0.0f,
-               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0);
+               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0, int useful = 0);
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 
@@ -226,13 +226,13 @@ public:
     /// set_penalties() set over its conversation's tokens; the conversation keeps y and the accepted drafts, and its
     /// drafter rings are seeded with them.  The bound conversation stays bound.
     bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
-    /// The drafter for n conversations (2 or more, distinct) in one pass: draft()'s drafts and confidences for each
+    /// The drafter for n conversations (2 or more, distinct) in a batch: draft()'s drafts and confidences for each
     /// conversation seqs[i] after its token ys[i] (the drafter's argmax), the blocks' rows through the DSpark blocks
-    /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
-    /// block's room in its context); else each drafts alone with draft().
+    /// together.  can_draft_multi checks context and window capacity, allowing two pairs on TP4.
+    /// Both draft calls may omit the tail past 'useful' (0 means no caller limit).
     bool can_draft_multi(const int* seqs, int n) const;
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
-                     std::vector<std::vector<float>>& conf, std::string& err);
+                     std::vector<std::vector<float>>& conf, std::string& err, int useful = 0);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
     int verify_max() const;   // the rows a window or a multi step takes at most

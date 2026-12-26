@@ -657,6 +657,59 @@ __global__ void __launch_bounds__(512) compress_kernel(const float* __restrict__
     }
 }
 
+// One CTA per completed pair. Only CTA 0 reads or modifies the prior ring, even at odd p0.
+// A verify window saves what each token overwrote, so only the first rejected write per
+// slot needs undoing. Undo rows use the existing kWin-strided, per-run scratch.
+template <bool Verify>
+__global__ void __launch_bounds__(512) compress2_kernel(const float* __restrict__ kv, const float* __restrict__ score,
+                                                       float* state, float* scores, int p0, int T,
+                                                       const float* __restrict__ w, float eps,
+                                                       float* __restrict__ latent, float* undo) {
+    constexpr int d = 512;
+    const int b = blockIdx.x, e = threadIdx.x, start = 2 * b - (p0 & 1);
+    if (start + 1 < T) {
+        const int i = start * d + e;
+        const float s0 = start < 0 ? scores[e] : score[i], s1 = score[i + d];
+        const float x0 = start < 0 ? state[e] : kv[i], x1 = kv[i + d];
+        const float m = fmaxf(fmaxf(-FLT_MAX, s0), s1);
+        const float a = expf(s0 - m), z = expf(s1 - m);
+        const float den = (0.0f + a) + z;
+        float acc = 0.0f;
+        acc += x0 * (a / den);
+        acc += x1 * (z / den);
+        const float inv = rsqrtf(block_sum(0.0f + acc * acc) / (float) d + eps);
+        latent[b * d + e] = acc * inv * w[e];
+    }
+    if constexpr (Verify) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int t = 2 * b + j;
+            if (t < T) {
+                const int old = ((p0 + t) & 1) * d + e;
+                undo[t * d + e] = b == 0 ? state[old] : kv[(t - 2) * d + e];
+                undo[(kWin + t) * d + e] = b == 0 ? scores[old] : score[(t - 2) * d + e];
+            }
+        }
+    }
+    if (b == 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int t = T - 1 - j;
+            if (t >= 0) {
+                const int to = ((p0 + t) & 1) * d + e;
+                state[to] = kv[t * d + e];
+                scores[to] = score[t * d + e];
+            }
+        }
+    }
+}
+__global__ void undo2_kernel(float* state, float* scores, const float* undo, int p0, int keep) {
+    const int t = keep + blockIdx.x, e = threadIdx.x;
+    const int to = ((p0 + t) & 1) * 512 + e;
+    state[to] = undo[t * 512 + e];
+    scores[to] = undo[(t + kWin) * 512 + e];
+}
+
 // ---------------------------------------------------------------- per-query sizes
 __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
     if (r.gen == 0) {
@@ -677,12 +730,13 @@ __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
 // ---------------------------------------------------------------- the indexer
 // a thread a position: its key row (KF: kKvFp4p packed, or BF16) against every head's query (shared memory), relu,
 // weighted sum
-template <int HD, int KF>
+template <int HD, int KF, int FixedHeads = 0>
 __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
-                                                               const uint8_t* __restrict__ kc, int heads, int n,
+                                                               const uint8_t* __restrict__ kc, int count, int n,
                                                                const int* __restrict__ cand, int cand_stride, int blk,
                                                                Rows lim, float* __restrict__ out,
                                                                long long out_stride) {
+    const int heads = FixedHeads ? FixedHeads : count;
     extern __shared__ float qs[];   // heads * HD, then heads weights
     const int t = blockIdx.y;
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
@@ -1059,7 +1113,7 @@ constexpr int kStage = 16;   // rows a pass stages (a thread: 32 values of one)
 
 // values part * 32 .. + 32 of a packed compressed row (kKvFp4, 512 values) as BF16 into dst[0 .. 4) (exact: the
 // values are E2M1 times an E4M3 scale)
-__device__ __forceinline__ void unpack32(const uint8_t* rr, int part, uint4* dst) {
+__device__ __forceinline__ void unpack32(const uint8_t* rr, int part, uint4* dst, int sw = 0) {
     const uint4 cw = *(const uint4*) (rr + part * 16);   // 32 codes, two scale groups
     const float k0 = e4m3_value(rr[256 + part * 2]) * 16384.0f, k1 = e4m3_value(rr[256 + part * 2 + 1]) * 16384.0f;
     const uint32_t wv[4] = {cw.x, cw.y, cw.z, cw.w};
@@ -1071,10 +1125,10 @@ __device__ __forceinline__ void unpack32(const uint8_t* rr, int part, uint4* dst
         const float lo = e2m1_val14(b) * ks, hi = e2m1_val14(b >> 4) * ks;   // (exact: their BF16 bits)
         o[i] = (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
     }
-    dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
-    dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
-    dst[2] = make_uint4(o[8], o[9], o[10], o[11]);
-    dst[3] = make_uint4(o[12], o[13], o[14], o[15]);
+    dst[0 ^ sw] = make_uint4(o[0], o[1], o[2], o[3]);
+    dst[1 ^ sw] = make_uint4(o[4], o[5], o[6], o[7]);
+    dst[2 ^ sw] = make_uint4(o[8], o[9], o[10], o[11]);
+    dst[3 ^ sw] = make_uint4(o[12], o[13], o[14], o[15]);
 }
 
 // a few queries' attention (a decode step, a short window): the rows each query selects decoded once to BF16 rows -
@@ -1096,7 +1150,7 @@ __global__ void __launch_bounds__(kThreads) unpack_sel_kernel(const uint8_t* __r
     unpack32(ckv + (size_t) sel[(size_t) t * sel_stride + i] * kv_row_bytes(kKvFp4, 512), part, (uint4*) (out + r * 512 + part * 32));
 }
 
-template <int G>
+template <int G, bool Fast = false>
 __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const float* __restrict__ q,
                                                                       const uint16_t* __restrict__ win,
                                                                       const uint8_t* __restrict__ ckv,
@@ -1135,6 +1189,12 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     for (int g = 0; g < G; ++g) o0[g] = o1[g] = 0.0f;
     const int c = threadIdx.x * 2;
     const int sr = threadIdx.x >> 4, part = threadIdx.x & 15;   // the staging: a thread's row and 32 values
+    // Permute the 64 uint4 vectors of each shared row by v -> v ^ ((v >> 3) & 3).
+    // The stage stores, dot loads and weighted loads stride by 4, 2 and 1 vectors.
+    // In each case eight consecutive vector accesses now cover all 32 shared banks.
+    const int stage_sw = Fast ? (part >> 1) & 3 : 0;
+    const int dot_vec = (lane * 2) ^ (Fast ? (lane >> 2) & 3 : 0);
+    const int sum_col = c ^ (Fast ? (wp & 3) * 8 : 0);
     // rows [s0, s0 + n) of the tile at t0 into tile[] as BF16
     auto stage = [&](int t0, int s0, int n) {
         if (sr >= n) return;
@@ -1142,13 +1202,13 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
         uint4* dst = (uint4*) (tile + sr * d + part * 32);
         if (t0 + j < n_win) {   // a window row: BF16 already
             const uint4* src = (const uint4*) (rows[j] + part * 64);
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-            dst[3] = src[3];
+            dst[0 ^ stage_sw] = src[0];
+            dst[1 ^ stage_sw] = src[1];
+            dst[2 ^ stage_sw] = src[2];
+            dst[3 ^ stage_sw] = src[3];
             return;
         }
-        unpack32(rows[j], part, dst);
+        unpack32(rows[j], part, dst, stage_sw);
     };
     const int total = n_win + n_sel;
     for (int t0 = 0; t0 < total; t0 += kAttTile) {
@@ -1158,7 +1218,10 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
             rows[threadIdx.x] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * d) : ckv + (size_t) sl[j - n_win] * crow;
         }
         __syncthreads();
-        for (int s0 = 0; s0 < nt; s0 += kStage) {   // the dots
+        // The dots are independent. Leave the first stage in shared memory for the
+        // sum. The scores, softmax and output accumulations retain their original order.
+        for (int step = 0; step < nt; step += kStage) {
+            const int s0 = Fast ? ((nt - 1) / kStage) * kStage - step : step;
             const int n = min(kStage, nt - s0);
             stage(t0, s0, n);
             __syncthreads();
@@ -1166,9 +1229,9 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
 #pragma unroll 2
 #endif
             for (int r = wr; r < n; r += W) {   // (two rows' chains at once)
-                const uint16_t* vr = tile + r * d + lane * 16;
-                const uint4 a = *(const uint4*) vr;
-                const uint4 b = *(const uint4*) (vr + 8);
+                const uint4* row = (const uint4*) (tile + r * d);
+                const uint4 a = row[dot_vec];
+                const uint4 b = row[dot_vec ^ 1];
                 const uint16_t* pa = (const uint16_t*) &a;
                 const uint16_t* pb = (const uint16_t*) &b;
                 float s = 0.0f;
@@ -1211,10 +1274,12 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
         }
         for (int s0 = 0; s0 < nt; s0 += kStage) {   // the weighted sums
             const int n = min(kStage, nt - s0);
-            stage(t0, s0, n);
-            __syncthreads();
+            if (!Fast || s0 != 0) {
+                stage(t0, s0, n);
+                __syncthreads();
+            }
             for (int r = 0; r < n; ++r) {
-                const uint32_t pr = *(const uint32_t*) (tile + r * d + c);
+                const uint32_t pr = *(const uint32_t*) (tile + r * d + sum_col);
                 const float v0 = bf16f((uint16_t) (pr & 0xffffu)), v1 = bf16f((uint16_t) (pr >> 16));
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
@@ -1940,9 +2005,12 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
 }
 
 // TP4: a shard owner consumes its own contribution from device memory.
+template<int Rank>
 __global__ void __launch_bounds__(kThreads) ar_local_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
-                                                        unsigned* bflags, int nm, int mi, int slot, int slots,
+                                                        unsigned* bflags, int members, int member, int slot, int slots,
                                                         unsigned seq) {
+    const int nm = Rank < 0 ? members : 4;
+    const int mi = Rank < 0 ? member : Rank;
     float4* x4 = (float4*) x;
     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
     const int lo = blockIdx.x * per, hi = min(n4, lo + per), cs = (hi - lo + nm - 1) / nm;
@@ -1962,15 +2030,32 @@ __global__ void __launch_bounds__(kThreads) ar_local_kernel(float* x, int n4, fl
     __syncthreads();
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
-        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int m = 0; m < nm; ++m) {
-            const float4 p = m == mi ? x4[q] : ld_fresh(row(m) + q);
-            if (m == 0) v = p;
-            else {
-                v.x = __fadd_rn(v.x, p.x);
-                v.y = __fadd_rn(v.y, p.y);
-                v.z = __fadd_rn(v.z, p.z);
-                v.w = __fadd_rn(v.w, p.w);
+        float4 v;
+        if constexpr (Rank >= 0) {
+            // Issue the three independent mapped reads together. Keep FP32 member order.
+            float4 p[4];
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+                p[m] = m == Rank ? x4[q] : ld_fresh(row(m) + q);
+            v = p[0];
+#pragma unroll
+            for (int m = 1; m < 4; ++m) {
+                v.x = __fadd_rn(v.x, p[m].x);
+                v.y = __fadd_rn(v.y, p[m].y);
+                v.z = __fadd_rn(v.z, p[m].z);
+                v.w = __fadd_rn(v.w, p[m].w);
+            }
+        } else {
+            v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int m = 0; m < nm; ++m) {
+                const float4 p = m == mi ? x4[q] : ld_fresh(row(m) + q);
+                if (m == 0) v = p;
+                else {
+                    v.x = __fadd_rn(v.x, p.x);
+                    v.y = __fadd_rn(v.y, p.y);
+                    v.z = __fadd_rn(v.z, p.z);
+                    v.w = __fadd_rn(v.w, p.w);
+                }
             }
         }
         sum[q] = v;
@@ -2669,6 +2754,19 @@ void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStre
     if (n > 0) strata_ds4_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
 }
 
+void compress2(const float* kv, const float* score, float* state, float* scores, int p0, int T, const float* w,
+               float eps, float* latent, float* undo, cudaStream_t s) {
+    if (T < 1) return;
+    const int blocks = (T + 1) / 2;
+    if (undo)
+        strata_ds4_launch(compress2_kernel<true>, blocks, 512, 0, s, kv, score, state, scores, p0, T, w, eps, latent, undo);
+    else
+        strata_ds4_launch(compress2_kernel<false>, blocks, 512, 0, s, kv, score, state, scores, p0, T, w, eps, latent, undo);
+}
+void undo2(float* state, float* scores, const float* undo, int p0, int T, int keep, cudaStream_t s) {
+    if (keep < T) strata_ds4_launch(undo2_kernel, std::min(2, T - keep), 512, 0, s, state, scores, undo, p0, keep);
+}
+
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
                   int d, const float* w, float eps, float* latent, cudaStream_t s) {
 #if defined(STRATA_METAL)
@@ -2676,6 +2774,20 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
     if (strata::dsv41::metal_host::compress_win(kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent)) return;
 #endif
     strata_ds4_launch(compress_kernel, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
+}
+
+void index_score32(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
+                 int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
+                 int kfmt) {
+    // Specialize only the tested 32-head packed layout. Preserve the dot product and head reduction order.
+    if (heads == 32 && hd == 128 && kfmt == kKvFp4p && n > 0 && (long long) n * T <= 262144) {
+        const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
+        const dim3 grid(cdiv(n, kThreads), T);
+        strata_ds4_launch(index_score_kernel<128, kKvFp4p, 32>, grid, kThreads, smem, s, q, w, (const uint8_t*) k,
+                          heads, n, cand, cand_stride, blk, lim, out, out_stride);
+        return;
+    }
+    index_score(q, w, k, heads, hd, T, n, cand, cand_stride, blk, lim, out, out_stride, s, kfmt);
 }
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
@@ -2760,6 +2872,17 @@ static int sm_count() {
     return v;
 }
 
+static int packed_group_size(int heads, int T, int heads_per_block) {
+    // packed rows: as many heads a block as still leaves two blocks a multiprocessor (a decoded row serves them all)
+    int G = heads_per_block;
+    if (G != 1 && G != 2 && G != 4 && G != 8) {
+        G = 8;
+        while (G > 1 && (heads % G != 0 || (heads / G) * T < 2 * sm_count())) G /= 2;
+    }
+    if (heads % G != 0) G = 1;
+    return G;
+}
+
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt, int heads_per_block, const AttnScratch* scr) {
@@ -2821,18 +2944,31 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         return;
     }
 #endif
-    // packed rows: as many heads a block as still leaves two blocks a multiprocessor (a decoded row serves them all)
-    int G = heads_per_block;    if (G != 1 && G != 2 && G != 4 && G != 8) {
-        G = 8;
-        while (G > 1 && (heads % G != 0 || (heads / G) * T < 2 * sm_count())) G /= 2;
-    }
-    if (heads % G != 0) G = 1;
+    const int G = packed_group_size(heads, T, heads_per_block);
     const dim3 grid(heads / G, T);
     const uint8_t* c = (const uint8_t*) ckv;
     if (G == 8) strata_ds4_launch(sparse_attn_packed_kernel<8>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
     else if (G == 4) strata_ds4_launch(sparse_attn_packed_kernel<4>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
     else if (G == 2) strata_ds4_launch(sparse_attn_packed_kernel<2>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
     else strata_ds4_launch(sparse_attn_packed_kernel<1>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+}
+
+void sparse_attn_packed_fast(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
+                 const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
+                 int ckv_fmt, int heads_per_block, const AttnScratch* scr) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (a.gen != 0 && T > kAttnScratchT && d == 512 && ckv_fmt == kKvFp4 && heads_per_block != -1) {
+        const int G = packed_group_size(heads, T, heads_per_block);
+        const dim3 grid(heads / G, T);
+        const uint8_t* c = (const uint8_t*) ckv;
+        if (G == 8) strata_ds4_launch(sparse_attn_packed_kernel<8, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+        else if (G == 4) strata_ds4_launch(sparse_attn_packed_kernel<4, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+        else if (G == 2) strata_ds4_launch(sparse_attn_packed_kernel<2, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+        else strata_ds4_launch(sparse_attn_packed_kernel<1, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+        return;
+    }
+#endif
+    sparse_attn(q, win, ckv, sel, sel_stride, a, sink, heads, d, T, scale, out, s, ckv_fmt, heads_per_block, scr);
 }
 
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s) {
@@ -3031,8 +3167,12 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             const int grid = n <= 16 * 5120 ? 8 : 16;
             if (n <= 5 * 5120)
                 strata_ds4_launch(ar_once_kernel, grid, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
-            else
-                strata_ds4_launch(ar_local_kernel, grid, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+            else {
+                auto reduce = (!a.prefetch4 || n < 7 * 5120 || n > 64 * 5120) ? ar_local_kernel<-1> :
+                              mi == 0 ? ar_local_kernel<0> : mi == 1 ? ar_local_kernel<1> :
+                              mi == 2 ? ar_local_kernel<2> : ar_local_kernel<3>;
+                strata_ds4_launch(reduce, grid, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+            }
             return;
         }
         if (f16)
