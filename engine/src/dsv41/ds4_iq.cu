@@ -712,7 +712,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     const uint8_t* blob;
     int m0, m1;
     if constexpr (packed_iq1) {
-        static_assert(lean && NE == 2);
+        static_assert(lean && (NE == 2 || NE == 4));
         // The dense group list has no holes. All later items are out of range too.
         if (grp >= *a.n_groups) return;
         blob = (const uint8_t*) a.grp_ptr[grp];
@@ -770,12 +770,20 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
         }
     };
     if constexpr (exact) {
-        // Decode each weight block once for the two active rows. For odd counts the
-        // final row has a separate pass without testing/loading a second activation.
-        static_assert(lean && NE == 2);
+        // Accumulation order stays unchanged for each output. Rows of the
+        // same expert share one weight decode per pass, with exact tails.
+        static_assert(lean && (NE == 2 || NE == 4));
         int mm = m0;
-        for (; mm + 1 < m1; mm += 2) pass(mm, std::integral_constant<int, 2>{});
-        if (mm < m1) pass(mm, std::integral_constant<int, 1>{});
+        for (; mm + NE <= m1; mm += NE) pass(mm, std::integral_constant<int, NE>{});
+        if constexpr (NE == 2) {
+            if (mm < m1) pass(mm, std::integral_constant<int, 1>{});
+        } else {
+            switch (m1 - mm) {
+                case 1: pass(mm, std::integral_constant<int, 1>{}); break;
+                case 2: pass(mm, std::integral_constant<int, 2>{}); break;
+                case 3: pass(mm, std::integral_constant<int, 3>{}); break;
+            }
+        }
     } else {
         for (int mm = m0; mm < m1; mm += NE) pass(mm, std::integral_constant<int, NE>{});
     }
@@ -800,7 +808,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     const uint8_t* blob;
     int m0, m1;
     if constexpr (packed_iq1) {
-        static_assert(lean && NE == 2);
+        static_assert(lean && (NE == 2 || NE == 4));
         // The dense group list has no holes. All later items are out of range too.
         if (grp >= *a.n_groups) return;
         blob = (const uint8_t*) a.grp_ptr[grp];
@@ -849,12 +857,20 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
         }
     };
     if constexpr (exact) {
-        // Decode each weight block once for the two active rows. For odd counts the
-        // final row has a separate pass without testing/loading a second activation.
-        static_assert(lean && NE == 2);
+        // Accumulation order stays unchanged for each output. Rows of the
+        // same expert share one weight decode per pass, with exact tails.
+        static_assert(lean && (NE == 2 || NE == 4));
         int mm = m0;
-        for (; mm + 1 < m1; mm += 2) pass(mm, std::integral_constant<int, 2>{});
-        if (mm < m1) pass(mm, std::integral_constant<int, 1>{});
+        for (; mm + NE <= m1; mm += NE) pass(mm, std::integral_constant<int, NE>{});
+        if constexpr (NE == 2) {
+            if (mm < m1) pass(mm, std::integral_constant<int, 1>{});
+        } else {
+            switch (m1 - mm) {
+                case 1: pass(mm, std::integral_constant<int, 1>{}); break;
+                case 2: pass(mm, std::integral_constant<int, 2>{}); break;
+                case 3: pass(mm, std::integral_constant<int, 3>{}); break;
+            }
+        }
     } else {
         for (int mm = m0; mm < m1; mm += NE) pass(mm, std::integral_constant<int, NE>{});
     }
@@ -1534,6 +1550,7 @@ template <int T>
 void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if constexpr (T == kQ1_0 || T == kIQ1_S) {
+        if (a.grp_ptr && a.pack == 5) return launch_gu<T, 4, true, (T == kIQ1_S), true>(a, groups, s);
         if (a.grp_ptr && a.pack == 4) return launch_gu<T, 2, true, (T == kIQ1_S), true>(a, groups, s);
     }
 #endif
@@ -1553,6 +1570,7 @@ template <int T>
 void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if constexpr (T == kQ1_0 || T == kIQ1_S) {
+        if (a.grp_ptr && a.pack == 5) return launch_dn<T, 4, true, (T == kIQ1_S), true>(a, groups, s);
         if (a.grp_ptr && a.pack == 4) return launch_dn<T, 2, true, (T == kIQ1_S), true>(a, groups, s);
     }
 #endif

@@ -1510,10 +1510,120 @@ __global__ void __launch_bounds__(kThreads) swiglu_q8_kernel(const float* __rest
     if (!(threadIdx.x & 31)) d[i / 32] = sc;
 }
 
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+namespace {
+// Keep the same signed Q8 values and scales for the routed gate/up kernel.
+// The unused tail of the scale buffer holds one unscaled activation sum per
+// 32 values, replacing eight DP4As per Q5_K sub-block per output row.
+template<bool gated>
+__global__ void __launch_bounds__(256) shared5_quant(const float* __restrict__ input,
+        const float* __restrict__ up, float lim, int8_t* __restrict__ q, float* __restrict__ d) {
+    const int i = 256 * blockIdx.x + threadIdx.x;
+    float v = input[i];
+    if constexpr (gated) {
+        float u = up[i];
+        if (lim > 0.0f) {
+            v = fminf(v, lim);
+            u = fminf(fmaxf(u, -lim), lim);
+        }
+        v = v / (1.0f + expf(-v)) * u;
+    }
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float sc = am / 127.0f;
+    int sum = (int8_t) (am > 0.f ? __float2int_rn(v / sc) : 0);
+    q[i] = (int8_t) sum;
+#if __CUDA_ARCH__ >= 800
+    sum = __reduce_add_sync(0xffffffffu, sum);
+#else
+#pragma unroll
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+#endif
+    if (!(threadIdx.x & 31)) {
+        d[i / 32] = sc;
+        d[gridDim.x * 8 + i / 32] = (float) sum;
+    }
+}
+
+// Eight lanes per 176-byte block, direct 16-byte vector reads of the
+// header, high bits and nibbles. All T columns share the decoded bytes.
+// K=512 uses half a warp per output, reproducing the zero-padded first
+// XOR reduction step of iq::mv_q5k_kernel.
+template<int T, int K>
+__global__ void __launch_bounds__(128) shared5_mv(
+        const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, int ld0, int ld1,
+        const int8_t* __restrict__ q, const float* __restrict__ scales,
+        float* __restrict__ out0, float* __restrict__ out1, int n) {
+    constexpr int NB = K / 32;
+    constexpr int W = K == 512 ? 16 : 32;
+    const int lane = threadIdx.x % W;
+    const int row = (128 / W) * blockIdx.x + threadIdx.x / W;
+    const int ib = lane & 7;
+    const int off = 8 * (ib & 3);
+    const uint8_t* w = blockIdx.y ? w1 + row * ld1 : w0 + row * ld0;
+    float acc[T] = {};
+    if (lane < NB) {
+#pragma unroll
+        for (int kb = lane; kb < NB; kb += 32) {
+            const uint4* b = (const uint4*)(w + 176 * (kb >> 3));
+            const uint4 a = b[0];
+            const int s0 = a.y >> off, m0 = a.z >> off, sm = a.w >> off;
+            const int s = ib < 4 ? (s0 & 63) : ((sm & 15) | ((s0 >> 2) & 48));
+            const int m = ib < 4 ? (m0 & 63) : (((sm >> 4) & 15) | ((m0 >> 2) & 48));
+            const float d_sc = __fmul_rn(__half2float(__ushort_as_half((uint16_t) a.x)), (float)s);
+            const float m_val = __fmul_rn(__half2float(__ushort_as_half((uint16_t) (a.x >> 16))), (float)m);
+            const uint4 lo0 = b[3 + (ib & 6)], lo1 = b[4 + (ib & 6)], hi0 = b[1], hi1 = b[2];
+            const uint32_t lo[] = {lo0.x,lo0.y,lo0.z,lo0.w,lo1.x,lo1.y,lo1.z,lo1.w};
+            const uint32_t hi[] = {hi0.x,hi0.y,hi0.z,hi0.w,hi1.x,hi1.y,hi1.z,hi1.w};
+            int v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                v[j] = ((lo[j] >> (4 * (ib & 1))) & 0x0f0f0f0fu) | (((hi[j] >> ib) & 0x01010101u) << 4);
+#pragma unroll
+            for (int c = 0; c < T; ++c) {
+                const int i = c * NB + kb;
+                const int4* x = (const int4*)(q + i * 32);
+                const int4 p = x[0], r = x[1];
+                int u = __dp4a(v[0], p.x, 0), z = __dp4a(v[4], r.x, 0);
+                u = __dp4a(v[1], p.y, u); z = __dp4a(v[5], r.y, z);
+                u = __dp4a(v[2], p.z, u); z = __dp4a(v[6], r.z, z);
+                u = __dp4a(v[3], p.w, u); z = __dp4a(v[7], r.w, z);
+                const float dot = __fsub_rn(__fmul_rn(d_sc, (float)(u+z)), __fmul_rn(m_val, scales[T * NB + i]));
+                acc[c] = fmaf(scales[i], dot, acc[c]);
+            }
+        }
+    }
+    float* dst = blockIdx.y ? out1 : out0;
+#pragma unroll
+    for (int c = 0; c < T; ++c) {
+        float y = acc[c];
+        if constexpr (W < 32) y = __fadd_rn(y, 0.f);
+#pragma unroll
+        for (int o = W / 2; o; o >>= 1) y += __shfl_xor_sync(0xffffffffu, y, o);
+        if (!lane) dst[row + c*n] = __fadd_rn(y, 0.f);
+    }
+}
+template<int T>
+void run_shared5(const x3::Mat& gate, const x3::Mat& up, const x3::Mat& down, const float* x,
+                 float* sg, float* su, float* out, int FF, float lim, Scratch* sc, cudaStream_t s) {
+    constexpr int D = 5120;
+    static_assert(T <= 6 && 2 * T * D <= kMaxEnt * kMaxEmbd);
+    strata_ds4_launch(shared5_quant<false>, T*D/256, 256, 0, s, x, nullptr, lim, sc->xq, sc->xd);
+    strata_ds4_launch((shared5_mv<T,D>), dim3(FF/4, 2), 128, 0, s, (const uint8_t*)gate.raw, (const uint8_t*)up.raw,
+                      (int)row_stride(gate), (int)row_stride(up), sc->xq, sc->xd, sg, su, FF);
+    strata_ds4_launch(shared5_quant<true>, T*FF/256, 256, 0, s, sg, su, lim, sc->hq, sc->hd);
+    auto kernel = FF == 512 ? shared5_mv<T,512> : shared5_mv<T,768>;
+    strata_ds4_launch(kernel, FF == 512 ? D/8 : D/4, 128, 0, s, (const uint8_t*)down.raw, nullptr,
+                      (int)row_stride(down), 0, sc->hq, sc->hd, out, nullptr, D);
+}
+} // namespace
+#endif
+
 // The shared and routed experts read the same normalized input. Preserve xq and xd
 // in the per-stream scratch until the routed gate/up consumes them later on s.
 bool shared_q5(const x3::Mat& gate, const x3::Mat& up, const x3::Mat& down, const float* x,
-               float* sg, float* su, float* out, int D, int FF, int T, float lim, cudaStream_t s) {
+               float* sg, float* su, float* out, int D, int FF, int T, float lim, cudaStream_t s, bool direct) {
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (D != 5120 || (FF != 512 && FF != 768) || T < 1 || T > kMaxEnt || iq_q8k()) return false;
     auto valid = [](const x3::Mat& m, int k, int n) {
@@ -1522,6 +1632,24 @@ bool shared_q5(const x3::Mat& gate, const x3::Mat& up, const x3::Mat& down, cons
     if (!valid(gate, D, FF) || !valid(up, D, FF) || !valid(down, FF, D)) return false;
     Scratch* sc = scratch(s);
     if (!sc) return false;
+    // Match iq::mv's legacy Q5_K diagnostic switch.
+    static const bool old_q5 = [] {
+        const char* p = std::getenv("DS4_Q5K_OLD");
+        return p && p[0] == '1';
+    }();
+    auto suitable = [](const x3::Mat& m) {
+        return (((uintptr_t)m.raw | row_stride(m)) & 15u) == 0 && row_stride(m) <= 65536;
+    };
+    if (direct && !old_q5 && T <= 6 && suitable(gate) && suitable(up) && suitable(down)) {
+        switch (T) {
+            case 1: run_shared5<1>(gate, up, down, x, sg, su, out, FF, lim, sc, s); return true;
+            case 2: run_shared5<2>(gate, up, down, x, sg, su, out, FF, lim, sc, s); return true;
+            case 3: run_shared5<3>(gate, up, down, x, sg, su, out, FF, lim, sc, s); return true;
+            case 4: run_shared5<4>(gate, up, down, x, sg, su, out, FF, lim, sc, s); return true;
+            case 5: run_shared5<5>(gate, up, down, x, sg, su, out, FF, lim, sc, s); return true;
+            case 6: run_shared5<6>(gate, up, down, x, sg, su, out, FF, lim, sc, s); return true;
+        }
+    }
     auto task = [&](const x3::Mat& m, const int8_t* q, const float* d, float* y) {
         iq::MvJob b{};
         b.w = (const uint8_t*) m.raw;
@@ -1658,6 +1786,12 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int tune, bool reuse_x) {
     if (!mx) {   // low-bit experts: ds4_iq's kernels on the same groups and scratch
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts")) return false;
         ia.pack = (tune & 524288) ? 4 : (tune >> 7) & 3;
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if ((tune & 268435456) && a.T >= 3 && a.T <= 6 && a.n_embd == 5120 &&
+            (a.n_ff == 512 || a.n_ff == 768) && a.grp_ptr && ia.pack == 4 &&
+            (ia.tg == iq::kQ1_0 || ia.tg == iq::kIQ1_S) && (ia.td == iq::kQ1_0 || ia.td == iq::kIQ1_S))
+            ia.pack = 5;
+#endif
         ia.grp_ptr = a.grp_ptr;
         ia.grp_start = a.grp_start;
         ia.grp_ent = a.grp_ent;

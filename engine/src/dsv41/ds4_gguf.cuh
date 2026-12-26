@@ -75,7 +75,7 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 /// x3::moe_gate_up / moe_down / win_experts / set_gate_up / set_down for a GGUF's experts (lay.fmt == kFmtMXFP4; the
 /// roles' types in lay.K, see expert_type).
 bool shared_q5(const x3::Mat& gate, const x3::Mat& up, const x3::Mat& down, const float* x,
-               float* sg, float* su, float* out, int D, int FF, int T, float lim, cudaStream_t s);
+               float* sg, float* su, float* out, int D, int FF, int T, float lim, cudaStream_t s, bool direct = false);
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s, int tune = 0, bool reuse_x = false);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s, int tune = 0);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s, int tune = 0, bool reuse_x = false);

@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <climits>
+#include <type_traits>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -1912,6 +1914,100 @@ __global__ void combine_kernel(const float* __restrict__ ed, const float* __rest
     out[(size_t) t * dim + e] = a;
 }
 
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+__device__ __forceinline__ int max_route_int(int v) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffu, v);
+#else
+    for (int i=16; i; i/=2) v = max(v,__shfl_xor_sync(0xffffffffu, v, i));
+    return v;
+#endif
+}
+
+// A CTA sees 384 scores for each of at most 6 tokens. Top-6 is selected
+// in one warp per token. Group the selected experts in first occurrence
+// order. Each set bit is one position in a dense [T,6] array.
+template<int T>
+__global__ void __launch_bounds__(384) route384(const float* __restrict__ logits, const float* bias,
+        float scale, const unsigned long long* table, int* ids, float* weights, unsigned long long* plan,
+        unsigned long long* grouped, int* starts, int* entries, int* ngroups) {
+    constexpr unsigned full=0xffffffffu;
+    const int i=threadIdx.x, lane=i&31, t=i>>5;
+    __shared__ float raw[T][384];
+    __shared__ unsigned long long masks[384];
+    __shared__ int keys[36], offset[36], counts[2], sizes[2];
+    masks[i]=0;
+    #pragma unroll
+    for (int j=0; j<T; ++j) {
+        const float z=logits[j*1024+i];
+        raw[j][i]=sqrtf(z > 20.f ? z : log1pf(expf(z)));
+    }
+    __syncthreads();
+    if (t<T) {
+        int score[12], chosen[6];
+        float sum=0.f;
+        #pragma unroll
+        for (int j=0; j<12; ++j) {
+            int e=j*32+lane;
+            float v=raw[t][e]+bias[e];
+            // Signed integer order, with the two zeroes tied and NaNs excluded.
+            int b=__float_as_int(v == 0.f ? 0.f : v);
+            score[j]=v >= -FLT_MAX ? (b<0 ? b^0x7fffffff : b) : INT_MIN;
+        }
+        #pragma unroll 1
+        for (int j=0; j<6; ++j) {
+            int best=INT_MIN, id=INT_MAX;
+            #pragma unroll
+            for (int a=0; a<12; ++a)
+                if (score[a]>best) best=score[a], id=32*a+lane;
+            int high=max_route_int(best);
+            int pick=-max_route_int(best==high ? -id : -INT_MAX);
+            if (pick>=384) {
+                if (!lane) pick=route_fallback_pick(chosen,j,384);
+                pick=__shfl_sync(full,pick,0);
+            }
+            chosen[j]=pick;
+            sum+=raw[t][pick];
+            #pragma unroll
+            for (int a=0; a<12; ++a)
+                if (32*a+lane==pick) score[a]=__float_as_int(-FLT_MAX)^0x7fffffff;
+        }
+        if (lane<6) {
+            int id=chosen[lane], p=t*6+lane, e=t*8+lane;
+            ids[e]=id;
+            weights[e]=raw[t][id]/(sum+1e-20f)*scale;
+            plan[e]=table[id];
+            keys[p]=id;
+            atomicOr(&masks[id],1ull<<p);
+        }
+    }
+    __syncthreads();
+    // All threads remain active through the CTA barriers.
+    unsigned long long matches=i<6*T ? masks[keys[i]] : 0;
+    int first=__ffsll(matches)-1, n=__popcll(matches);
+    bool leader=i==first;
+    unsigned leaders=__ballot_sync(full,leader);
+    int before=__popc(leaders & ((1u<<lane)-1)), end=leader?n:0;
+    #pragma unroll
+    for (int d=1; d<32; d*=2) {
+        int other=__shfl_up_sync(full,end,d);
+        if (lane>=d) end+=other;
+    }
+    if (i<64 && lane==31) counts[t]=__popc(leaders), sizes[t]=end;
+    __syncthreads();
+    if (t) before+=counts[0],end+=sizes[0];
+    if (leader) {
+        grouped[before]=table[keys[i]];
+        starts[before]=offset[i]=end-n;
+    }
+    if (i==63) {
+        *ngroups=before;
+        starts[before]=end;
+    }
+    __syncthreads();
+    if (matches) entries[offset[first]+__popcll(matches & ((1ull<<i)-1))]=(i/6)*8+i%6;
+}
+#endif
 __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restrict__ logits,
                                                             const float* __restrict__ bias, int n, int k,
                                                             float route_scale, const unsigned long long* __restrict__ vram,
@@ -2508,6 +2604,98 @@ __global__ void __launch_bounds__(128) ar4_quarter_kernel(
         }
     }
 }
+
+// One block per stripe. For scheme 0 every card publishes its inputs once,
+// with one thread per float4. Scheme 1 lets each warp on the reducer read
+// one peer as soon as its stripe arrives. The reducer publishes its sum
+// into its own otherwise-unused input stripe, and every contributor only
+// waits for this one notification. No rank waits on its own publication.
+template<int Stripe, bool Owner>
+__global__ void __launch_bounds__(Stripe) ar4_warp_kernel(
+    const float* __restrict__ x, const float* __restrict__ res, const float* __restrict__ post,
+    const float* __restrict__ comb, float* __restrict__ out, float* rows, size_t stride,
+    unsigned* flags, int mi, int slots, unsigned offset, const unsigned* base) {
+    constexpr int width = 1280;
+    static_assert(width % Stripe == 0 && Stripe % 32 == 0);
+    const unsigned seq = *base + offset;
+    const int slot = (int)(seq % (unsigned)slots);
+    const int tid = threadIdx.x, owner = (int)blockIdx.x & 3;
+    const int pos = blockIdx.x * Stripe + tid;
+    const int t = pos / width;
+    const int off = pos + 3*t*width;
+    auto flag = [&](int rank) {
+        return flags + (((size_t)rank * slots + slot) * kArBlocks + blockIdx.x) * 8;
+    };
+    auto ptr = [&](int rank) {
+        return reinterpret_cast<float4*>(rows + ((size_t)rank * slots + slot) * stride) + blockIdx.x*Stripe;
+    };
+    const float4 local = reinterpret_cast<const float4*>(x)[pos];
+    if (!Owner || mi != owner) {
+        ptr(mi)[tid] = local;
+        __threadfence_system();
+        __syncthreads();
+        if (!tid) *(volatile unsigned*)flag(mi) = seq;
+    }
+    float4 r[4];
+    #pragma unroll
+    for (int j=0; j<4; ++j) r[j] = reinterpret_cast<const float4*>(res)[off+j*width];
+    float4 v;
+    if (!Owner || mi == owner) {
+        float4 p[4];
+        if constexpr (Owner) {
+            constexpr int pack = Stripe / 32;
+            __shared__ float4 tile[4][Stripe];
+            const int rank = tid / 32, lane = tid % 32;
+            if (rank < 4 && rank != mi) {
+                if (!lane) wait_at_least(flag(rank), seq);
+                __syncwarp();
+                float4 got[pack];
+                #pragma unroll
+                for (int u=0; u<pack; ++u) got[u] = ld_fresh(ptr(rank)+lane+32*u);
+                __syncwarp();
+                #pragma unroll
+                for (int u=0; u<pack; ++u) tile[rank][lane+32*u] = got[u];
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int m=0;m<4;++m) p[m] = m == mi ? local : tile[m][tid];
+        } else {
+            if (tid < 4 && tid != mi) wait_at_least(flag(tid), seq);
+            __syncthreads();
+            #pragma unroll
+            for (int m=0; m<4; ++m) p[m] = m == mi ? local : ld_fresh(ptr(m)+tid);
+        }
+        v = p[0];
+        #pragma unroll
+        for (int m=1; m<4; ++m) {
+            v.x = __fadd_rn(v.x,p[m].x);
+            v.y = __fadd_rn(v.y,p[m].y);
+            v.z = __fadd_rn(v.z,p[m].z);
+            v.w = __fadd_rn(v.w,p[m].w);
+        }
+        if constexpr (Owner) {
+            ptr(mi)[tid] = v;
+            __threadfence_system();
+            __syncthreads();
+            if (!tid) *(volatile unsigned*)flag(mi) = seq;
+        }
+    } else {
+        if (!tid) wait_at_least(flag(owner), seq);
+        __syncthreads();
+        v = ld_fresh(ptr(owner)+tid);
+    }
+    #pragma unroll
+    for (int k=0; k<4; ++k) {
+        float a = post[t*8+k];
+        float4 y = make_float4(__fmul_rn(a,v.x), __fmul_rn(a,v.y), __fmul_rn(a,v.z), __fmul_rn(a,v.w));
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            float c = comb[t*64+4*j+k];
+            y.x += c*r[j].x; y.y += c*r[j].y; y.z += c*r[j].z; y.w += c*r[j].w;
+        }
+        ((float4*)out)[off+k*width] = y;
+    }
+}
 #endif
 
 // Independent consumers for the three remote shards. The host-mapped
@@ -2847,6 +3035,26 @@ attnsplit::AttnSplitScratch split_scratch(cudaStream_t s, int heads) {
 }
 }  // namespace
 
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+void route_window384(const float* W, const float* x, int rows, float* logits, const float* bias, float scale,
+                     const unsigned long long* table, int* ids, float* weights, unsigned long long* plan,
+                     unsigned long long* grouped, int* starts, int* entries, int* ngroups, cudaStream_t s) {
+    gemv_f32(W, x, 384, 5120, rows, logits, 1024, s);
+    auto run = [&](auto count) {
+        constexpr int T = decltype(count)::value;
+        strata_ds4_launch(route384<T>, 1, 384, 0, s, logits, bias, scale, table, ids, weights,
+                          plan, grouped, starts, entries, ngroups);
+    };
+    switch (rows) {
+        case 1: run(std::integral_constant<int,1>{}); break;
+        case 2: run(std::integral_constant<int,2>{}); break;
+        case 3: run(std::integral_constant<int,3>{}); break;
+        case 4: run(std::integral_constant<int,4>{}); break;
+        case 5: run(std::integral_constant<int,5>{}); break;
+        case 6: run(std::integral_constant<int,6>{}); break;
+    }
+}
+#endif
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
@@ -3529,8 +3737,18 @@ void set_window_seq(unsigned* base, unsigned seq, cudaStream_t s) {
     strata_ds4_launch(write_window_seq, 1, 1, 0, s, base, seq);
 }
 void fused_post4_window(const float* x, const float* res, const float* post, const float* comb, float* out,
-                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s, bool overlap4) {
+                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s, bool overlap4, bool warp4) {
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (warp4 && T >= 1 && T <= 6 && a.slots >= 2 && a.nm == 4) {
+        // One phase for 1-2 rows. For 3-6 rows exchange the sum instead
+        // of pulling all input stripes on every GPU.
+        constexpr int span = 128;
+        static_assert(kArBlocks >= 6 * 1280 / span, "insufficient TP4 stripe flags");
+        auto kernel = T <= 2 ? ar4_warp_kernel<span,false> : ar4_warp_kernel<span,true>;
+        strata_ds4_launch(kernel, T*1280/span, span, 0, s, x, res, post, comb, out, a.data, a.stride,
+                          a.bflags, mi, a.slots, offset, base);
+        return;
+    }
     constexpr int quarters[7] = {0,0,0,0,256,640,640};
     const int tile = overlap4 && T > 0 && T <= 6 ? quarters[T] : 0;
     if (tile && a.slots >= 2 && a.nm == 4) {
