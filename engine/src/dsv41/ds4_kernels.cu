@@ -142,14 +142,14 @@ __global__ void embed_kernel(const uint16_t* __restrict__ rows, float* __restric
 constexpr int kFinMax = 32;   // values a thread holds: len <= 32 * 256
 
 // kPack: the rounded rows packed to f.pdst (f.quant's cache format) instead of written to x or f.dst
-template <bool kPack>
-__global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, long long stride, Finish f) {
+template <bool kPack, int kLimit>
+__device__ __forceinline__ void finish_body(float* x, int len, long long stride, Finish f) {
     float* v = x + (long long) blockIdx.x * stride;
-    float r[kFinMax];
+    float r[kLimit];
     const int nj = (len + kThreads - 1) / kThreads;
     float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < kFinMax; ++j) {
+    for (int j = 0; j < kLimit; ++j) {
         if (j >= nj) break;
         const int e = threadIdx.x + j * kThreads;
         r[j] = e < len ? v[e] : 0.0f;
@@ -159,7 +159,7 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
         const float tot = block_sum(ss);
         const float inv = rsqrtf(tot / (float) len + f.eps);
 #pragma unroll
-        for (int j = 0; j < kFinMax; ++j) {
+        for (int j = 0; j < kLimit; ++j) {
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
             if (e < len) r[j] = r[j] * inv * f.w[e];
@@ -169,7 +169,7 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
         const int r0 = len - f.rd;
         const int pos = f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step;
 #pragma unroll
-        for (int j = 0; j < kFinMax; ++j) {
+        for (int j = 0; j < kLimit; ++j) {
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
             const float other = __shfl_xor_sync(0xffffffffu, r[j], 1);
@@ -186,7 +186,7 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
     if (f.quant != 0 && !kPack) {
         const int g = f.quant == 2 ? 16 : 32;
 #pragma unroll
-        for (int j = 0; j < kFinMax; ++j) {
+        for (int j = 0; j < kLimit; ++j) {
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
             float a = e < len ? fabsf(r[j]) : 0.0f;
@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
         const int g = f.quant == 2 ? 16 : 32;
         uint8_t* pr = f.pdst + (long long) blockIdx.x * f.pdst_stride;
 #pragma unroll
-        for (int j = 0; j < kFinMax; ++j) {
+        for (int j = 0; j < kLimit; ++j) {
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
             float a = e < len ? fabsf(r[j]) : 0.0f;
@@ -241,13 +241,18 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
     }
     uint16_t* d = f.dst != nullptr ? f.dst + (long long) blockIdx.x * f.dst_stride : nullptr;
 #pragma unroll
-    for (int j = 0; j < kFinMax; ++j) {
+    for (int j = 0; j < kLimit; ++j) {
         if (j >= nj) break;
         const int e = threadIdx.x + j * kThreads;
         if (e >= len) continue;
         if (d != nullptr) d[e] = f2bf16(r[j]);
         else if (!kPack) v[e] = r[j];
     }
+}
+
+template <bool kPack>
+__global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, long long stride, Finish f) {
+    finish_body<kPack, kFinMax>(x, len, stride, f);
 }
 
 // ---------------------------------------------------------------- hyper-connections
@@ -977,13 +982,14 @@ constexpr int kAttTile = 64;
 // kContig: query t's selected rows are ckv's rows t * sel_stride .. (the scratch of rows decoded once a query) - read
 // without sel, a warp's rows of a tile loaded kPre at a time before their dots (0: as the BF16 kernel); the
 // arithmetic the same
-template <bool kContig, int kPre = 0>
-__global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __restrict__ q,
-                                                               const uint16_t* __restrict__ win,
-                                                               const uint16_t* __restrict__ ckv,
-                                                               const int* __restrict__ sel, int sel_stride,
-                                                               AttnRows ar, const float* __restrict__ sink, int heads,
-                                                               int d, float scale, float* __restrict__ out) {
+template <bool kContig, int kPre, bool kFinish>
+__device__ __forceinline__ void sparse_attn_body(
+        const float* __restrict__ q,
+        const uint16_t* __restrict__ win,
+        const uint16_t* __restrict__ ckv,
+        const int* __restrict__ sel, int sel_stride,
+        AttnRows ar, const float* __restrict__ sink, int heads,
+        int d, float scale, float* __restrict__ out, Finish f) {
     // d == 512: a thread owns 2 output values, a lane 16 of a row's dot
     const int h = blockIdx.x, t = blockIdx.y;
     int n_win, n_sel, w0;
@@ -1106,9 +1112,39 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     const float den = den_s + expf(sink[h] - m_run_s);
     const int c = threadIdx.x * 2;
     float* ov = out + ((size_t) t * heads + h) * d;
-    ov[c] = o0 / den;
-    ov[c + 1] = o1 / den;
+    if (kFinish) {
+        // Reuse the shared Q tile after the last tile-wide barrier. The
+        // two contiguous outputs per lane become two 256-wide stripes.
+        qs[c] = o0 / den;
+        qs[c + 1] = o1 / den;
+        __syncthreads();
+        f.pos += t; // blockIdx.x is a head index, always < f.vpp
+        finish_body<false, 2>(qs, 512, 0, f);
+        ov[threadIdx.x] = qs[threadIdx.x];
+        ov[threadIdx.x + kThreads] = qs[threadIdx.x + kThreads];
+    } else {
+        ov[c] = o0 / den;
+        ov[c + 1] = o1 / den;
+    }
 }
+
+template <bool kContig, int kPre = 0>
+__global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __restrict__ q,
+                                                               const uint16_t* __restrict__ win,
+                                                               const uint16_t* __restrict__ ckv,
+                                                               const int* __restrict__ sel, int sel_stride,
+                                                               AttnRows ar, const float* __restrict__ sink, int heads,
+                                                               int d, float scale, float* __restrict__ out) {
+    sparse_attn_body<kContig, kPre, false>(q, win, ckv, sel, sel_stride, ar, sink, heads, d, scale, out, Finish{});
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+__global__ void __launch_bounds__(kThreads) decode_attn512_kernel(
+        const float* q, const uint16_t* win, const uint16_t* rows, int stride, AttnRows ar,
+        const float* sink, int heads, float scale, float* out, Finish f) {
+    sparse_attn_body<true, 8, true>(q, win, rows, nullptr, stride, ar, sink, heads, 512, scale, out, f);
+}
+#endif
 
 // ---------------------------------------------------------------- sparse attention over the packed compressed rows
 // G heads of one query a block (8 / G warps a head): each pass stages 16 of a tile's rows in shared memory as BF16
@@ -1501,6 +1537,45 @@ __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* _
     }
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// At T <= n the old row r and incoming row r use the same physical
+// slot. Consume the old row and optional rollback bytes before any store.
+__global__ void __launch_bounds__(kThreads) decode_window512_kernel(
+        float* x, uint8_t* ring, uint16_t* ext, int n, int T, Finish f, uint8_t* backup) {
+    constexpr int D = 512;
+    constexpr size_t rb = kv_row_bytes(kKvFp8, D);
+    const int r = blockIdx.x;
+    const int64_t p = (int64_t) f.pos + r;
+    uint8_t* row = ring + (size_t) (p % n) * rb;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int e = threadIdx.x + j * kThreads;
+        ext[r * D + e] = p >= n ? f2bf16(e4m3_value(row[e]) * ue8m0_val(row[D + e / 32])) : (uint16_t) 0;
+    }
+    if (r >= T) return;
+    if (backup != nullptr)
+        for (int i = threadIdx.x; i < (int) rb; i += kThreads) backup[r * rb + i] = row[i];
+    __syncthreads();
+    __shared__ uint16_t tile[D];
+    f.dst = tile;
+    f.dst_stride = 0;
+    finish_body<false, 2>(x, D, D, f);
+    // This lane wrote both tile elements it reads. Pack at the smallest
+    // power-of-two scale as in ext_to_ring, including zero groups.
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int e = threadIdx.x + j * kThreads;
+        ext[(n + r) * D + e] = tile[e];
+        const float v = bf16f(tile[e]);
+        uint32_t a = __float_as_uint(v) & 0x7fffffffu;
+        for (int o = 16; o > 0; o >>= 1) a = max(a, (uint32_t) __shfl_xor_sync(0xffffffffu, a, o));
+        const int k = a == 0u ? 0 : (int) (a >> 23) - 135 + ((a & 0x7fffffu) > 0x600000u ? 1 : 0);
+        row[e] = (uint8_t) e4m3_code(v, k);
+        if ((e & 31) == 0) row[D + e / 32] = (uint8_t) (k + 127);
+    }
+}
+#endif
+
 __global__ void ring_restore_kernel(uint8_t* __restrict__ ring, const uint8_t* __restrict__ backup, long long p0, int n,
                                     int keep, size_t rb) {
     const int t = keep + blockIdx.x;
@@ -1636,6 +1711,71 @@ __global__ void __launch_bounds__(1024) argmax_share_kernel(const float* __restr
         *(volatile unsigned*) (slot + 2) = seq;
     }
 }
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// One 32-bit score and a global token id per card. The shared host buffer has
+// a separate four-card group for every step. Publish only after the data.
+__device__ __forceinline__ void best_in_warp(float& b, int& id) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        float x = __shfl_xor_sync(0xffffffffu, b, d);
+        int i = __shfl_xor_sync(0xffffffffu, id, d);
+        if (x > b || (x == b && i < id)) b = x, id = i;
+    }
+}
+__global__ void __launch_bounds__(1024) markov_vote4(const float* row, int n, int base,
+                                                     unsigned* dst, const unsigned* generation) {
+    __shared__ float scores[32];
+    __shared__ int ids[32];
+    const int t = threadIdx.x;
+    float best = __int_as_float(0xff800000);
+    int id = 0x7fffffff;
+    for (int j = t; j < n; j += 1024) {
+        const float x = row[j];
+        if (x > best) best = x, id = j;
+    }
+    best_in_warp(best, id);
+    if (!(t & 31)) scores[t >> 5] = best, ids[t >> 5] = id;
+    __syncthreads();
+    if (t < 32) {
+        best = scores[t], id = ids[t];
+        best_in_warp(best, id);
+        if (!t) {
+            const unsigned seq = *generation;
+            dst[0] = __float_as_uint(best);
+            dst[1] = base + (id == 0x7fffffff ? 0 : id);
+            __threadfence_system();
+            *(volatile unsigned*)(dst + 2) = seq;
+        }
+    }
+}
+// The first four lanes poll in parallel. Fetch both payload words from
+// all four slots in a single warp instruction, after all flags are ready.
+// E is immutable. There is no need to fetch its row after the last vote.
+__global__ void markov_collect4(const volatile unsigned* src, const unsigned* generation, int* out,
+                                const uint16_t* table, uint16_t* next) {
+    int t = threadIdx.x;
+    const unsigned seq = *generation;
+    if (t < 4)
+        while ((int)(src[4*t + 2] - seq) < 0) {
+#if __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
+        }
+    __syncwarp();
+    unsigned word = t < 8 ? src[(t >> 1)*4 + (t & 1)] : 0;
+    float best = __int_as_float(0xff800000);
+    int id = 0x7fffffff;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float x = __uint_as_float(__shfl_sync(0xffffffffu, word, 2*j));
+        const int i = __shfl_sync(0xffffffffu, word, 2*j+1);
+        if (x > best || (x == best && i < id)) best = x, id = i;
+    }
+    if (!t) *out = id;
+    if (next)
+        reinterpret_cast<uint4*>(next)[t] = reinterpret_cast<const uint4*>(table + (size_t) id*256)[t];
+}
+#endif
 // every member's share argmax of this step (slots nm apart) -> the global one into *tok, and its E row (host-mapped
 // BF16 [V][R]) into erow for the next step's bias
 __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E,
@@ -2175,6 +2315,200 @@ __global__ void __launch_bounds__(256) ar4_post_kernel(
         }
     }
 }
+
+
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// One CTA per stripe. Each warp owns one rank: publish our own stripe
+// independently of peer progress, or read one peer as soon as it is ready.
+// All four warps are resident in the same CTA, including the publisher.
+// Every kernel finishes reading before it can publish in the next round;
+// as with ar4_post_kernel we require at least two alternating slots.
+template<int Stripe>
+__global__ void __launch_bounds__(128) ar4_overlap_kernel(
+    const float* __restrict__ x, const float* __restrict__ res, const float* __restrict__ post,
+    const float* __restrict__ comb, float* __restrict__ out, int n4, float* rows, size_t stride,
+    unsigned* flags, int mi, int slots, unsigned offset, const unsigned* base) {
+    static_assert(Stripe % 128 == 0 && Stripe <= 640, "invalid TP4 stripe");
+    constexpr int width = 1280;
+    constexpr int pack = Stripe / 32;
+    __shared__ float4 tile[4][Stripe];
+    const unsigned seq = *base + offset;
+    const int slot = (int)(seq % (unsigned)slots);
+    const int rank = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int start = blockIdx.x * Stripe;
+    const size_t idx = (size_t)rank * slots + slot;
+    unsigned* ready = flags + (idx * kArBlocks + blockIdx.x) * 8;
+    float4* row = (float4*)(rows + idx * stride);
+    if (rank == mi) {
+        #pragma unroll
+        for (int u=0; u<pack; ++u) {
+            const int j = lane + 32*u;
+            if (width % Stripe == 0 || start+j < n4) {
+                float4 v = ((const float4*)x)[start+j];
+                row[start+j] = v;
+                tile[rank][j] = v;
+            }
+        }
+        __threadfence_system();
+        __syncwarp();
+        if (!lane) *(volatile unsigned*)ready = seq;
+    } else {
+        if (!lane) wait_at_least(ready, seq);
+        __syncwarp();
+        // Issue the full warp's PCIe reads before consuming any result.
+        float4 got[pack];
+        #pragma unroll
+        for (int u=0; u<pack; ++u) {
+            const int j = lane + 32*u;
+            if (width % Stripe == 0 || start+j < n4) got[u] = ld_fresh(row+start+j);
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int u=0; u<pack; ++u) {
+            const int j = lane + 32*u;
+            if (width % Stripe == 0 || start+j < n4) tile[rank][j] = got[u];
+        }
+    }
+    __syncthreads();
+    #pragma unroll 1
+    for (int j0=threadIdx.x; j0<Stripe; j0+=128) {
+        const int pos = start+j0;
+        if (pos >= n4) break;
+        const int t = pos/width;
+        const int off = pos + 3*t*width;
+        float4 p[4], r[4];
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            p[j] = tile[j][j0];
+            r[j] = ((const float4*)res)[off+j*width];
+        }
+        float4 v = p[0];
+        #pragma unroll
+        for (int m=1; m<4; ++m) {
+            v.x = __fadd_rn(v.x,p[m].x);
+            v.y = __fadd_rn(v.y,p[m].y);
+            v.z = __fadd_rn(v.z,p[m].z);
+            v.w = __fadd_rn(v.w,p[m].w);
+        }
+        #pragma unroll
+        for (int k=0; k<4; ++k) {
+            float a = post[t*8+k];
+            float4 y = make_float4(__fmul_rn(a,v.x), __fmul_rn(a,v.y), __fmul_rn(a,v.z), __fmul_rn(a,v.w));
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                float c = comb[t*64+4*j+k];
+                y.x += c*r[j].x; y.y += c*r[j].y; y.z += c*r[j].z; y.w += c*r[j].w;
+            }
+            ((float4*)out)[off+k*width] = y;
+        }
+    }
+}
+
+// Mapped TP4 reduce-scatter then all-gather within a stripe. Rank r sends
+// all but quarter r, then reuses that *vacant* quarter for its final sum.
+// The second flag plane in ArGroup protects the latter. This halves mapped
+// reads, preserves x0+x1+x2+x3 order and needs no additional allocations.
+template<int Stripe>
+__global__ void __launch_bounds__(128) ar4_quarter_kernel(
+    const float* __restrict__ x, const float* __restrict__ res, const float* __restrict__ post,
+    const float* __restrict__ comb, float* __restrict__ out, int n4, float* rows, size_t stride,
+    unsigned* flags, int mi, int slots, unsigned offset, const unsigned* base) {
+    constexpr int width = 1280, quarter = Stripe / 4;
+    static_assert(Stripe % 128 == 0 && width % Stripe == 0, "invalid TP4 quarter");
+    constexpr int pack = quarter / 32;
+    __shared__ float4 part[4][quarter], result[4][quarter];
+    const unsigned seq = *base + offset;
+    const int slot = (int)(seq % (unsigned)slots);
+    const int rank = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int start = blockIdx.x * Stripe;
+    const size_t idx = (size_t)rank * slots + slot;
+    unsigned* ready = flags + (idx * kArBlocks + blockIdx.x) * 8;
+    unsigned* reduced = ready + 4 * slots * kArBlocks * 8;
+    float4* row = (float4*)(rows + idx * stride) + start;
+    if (rank == mi) {
+        #pragma unroll
+        for (int q=0; q<4; ++q) {
+            #pragma unroll
+            for (int u=0; u<pack; ++u) {
+                const int j = lane + 32*u;
+                float4 val = ((const float4*)x)[start+q*quarter+j];
+                if (q == mi) part[rank][j] = val;
+                else row[q*quarter+j] = val;
+            }
+        }
+        __threadfence_system();
+        __syncwarp();
+        if (!lane) *(volatile unsigned*)ready = seq;
+    } else {
+        if (!lane) wait_at_least(ready, seq);
+        __syncwarp();
+        float4 got[pack];
+        #pragma unroll
+        for (int u=0; u<pack; ++u)
+            got[u] = ld_fresh(row + mi*quarter + lane + 32*u);
+        __syncwarp();
+        #pragma unroll
+        for (int u=0; u<pack; ++u)
+            part[rank][lane+32*u] = got[u];
+    }
+    __syncthreads();
+    // The publisher is resident in the same CTA as its consumers. No CTA
+    // depends on another CTA from this GPU. Co-locate sums with the sender.
+    if (rank == mi) {
+        #pragma unroll
+        for (int u=0; u<pack; ++u) {
+            const int j = lane + 32*u;
+            float4 v = part[0][j];
+            #pragma unroll
+            for (int m=1; m<4; ++m) {
+                float4 p = part[m][j];
+                v.x = __fadd_rn(v.x,p.x);
+                v.y = __fadd_rn(v.y,p.y);
+                v.z = __fadd_rn(v.z,p.z);
+                v.w = __fadd_rn(v.w,p.w);
+            }
+            row[mi*quarter+j] = v;
+            result[rank][j] = v;
+        }
+        __threadfence_system();
+        __syncwarp();
+        if (!lane) *(volatile unsigned*)reduced = seq;
+    } else {
+        if (!lane) wait_at_least(reduced, seq);
+        __syncwarp();
+        float4 got[pack];
+        #pragma unroll
+        for (int u=0; u<pack; ++u)
+            got[u] = ld_fresh(row + rank*quarter + lane + 32*u);
+        __syncwarp();
+        #pragma unroll
+        for (int u=0; u<pack; ++u)
+            result[rank][lane+32*u] = got[u];
+    }
+    __syncthreads();
+    #pragma unroll 1
+    for (int j0=threadIdx.x; j0<Stripe; j0+=128) {
+        const int pos = start+j0;
+        const int t = pos/width;
+        const int off = pos + 3*t*width;
+        float4 r[4];
+        #pragma unroll
+        for (int j=0; j<4; ++j) r[j] = ((const float4*)res)[off+j*width];
+        float4 v = result[j0/quarter][j0%quarter];
+        #pragma unroll
+        for (int k=0; k<4; ++k) {
+            float a = post[t*8+k];
+            float4 y = make_float4(__fmul_rn(a,v.x), __fmul_rn(a,v.y), __fmul_rn(a,v.z), __fmul_rn(a,v.w));
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                float c = comb[t*64+4*j+k];
+                y.x += c*r[j].x; y.y += c*r[j].y; y.z += c*r[j].z; y.w += c*r[j].w;
+            }
+            ((float4*)out)[off+k*width] = y;
+        }
+    }
+}
+#endif
 
 // Independent consumers for the three remote shards. The host-mapped
 // producer flag still orders each shard and the caller keeps the slot ack.
@@ -2989,6 +3323,28 @@ void sparse_attn_packed_fast(const float* q, const uint16_t* win, const void* ck
     sparse_attn(q, win, ckv, sel, sel_stride, a, sink, heads, d, T, scale, out, s, ckv_fmt, heads_per_block, scr);
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+void decode_window512(float* x, uint8_t* ring, uint16_t* ext, int n, int T, const Finish& f,
+                      uint8_t* backup, cudaStream_t s) {
+    strata_ds4_launch(decode_window512_kernel, n, kThreads, 0, s, x, ring, ext, n, T, f, backup);
+}
+bool decode_attn512(const float* q, const uint16_t* win, const void* ckv, const int* sel, int stride,
+                    const AttnRows& a, const float* sink, int heads, int T, float scale, float* out,
+                    const AttnScratch& scr, const Finish& f, cudaStream_t s) {
+    if (!scr.rows || T > scr.max_t || stride > scr.cap || a.gen || split_enabled()) return false;
+    int n = 0;
+    for (int t = 0; t < T; ++t) n = std::max(n, a.nsel[t]);
+    // Wide selections are bandwidth-bound. Keep the lower-register output path.
+    if (n > 256) return false;
+    if (n > 0)
+        strata_ds4_launch(unpack_sel_kernel, dim3(cdiv(n, kStage), T), kThreads, 0, s, (const uint8_t*) ckv,
+                          sel, stride, a, scr.cap, scr.rows);
+    strata_ds4_launch(decode_attn512_kernel, dim3(heads, T), kThreads, 0, s, q, win, scr.rows, scr.cap,
+                      a, sink, heads, scale, out, f);
+    return true;
+}
+#endif
+
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s) {
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::ring_to_ext(ring, ext, (long long) p0, n, d, kv_row_bytes(kKvFp8, d))) return;
@@ -3063,6 +3419,19 @@ void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const in
 void markov_share(float* logits, const uint16_t* H, const uint16_t* erow, int vn, int R, cudaStream_t s) {
     strata_ds4_launch(markov_share_kernel, cdiv(vn, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, H, erow, vn, R);
 }
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+void markov_chain4(float* rows, int stride, int vn, int v0, int member, int count,
+                   const uint16_t* weights, uint16_t* erow, const uint16_t* table, int* tokens,
+                   unsigned* slots, const unsigned* generation, cudaStream_t s) {
+    for (int i = 0; i < count; ++i) {
+        float* row = rows + (size_t) i * stride;
+        markov_share(row, weights, erow, vn, 256, s);
+        strata_ds4_launch(markov_vote4, 1, 1024, 0, s, row, vn, v0, slots + i*16 + member*4, generation);
+        strata_ds4_launch(markov_collect4, 1, 32, 0, s, slots + i*16, generation, tokens + i + 1,
+                          table, i + 1 < count ? erow : nullptr);
+    }
+}
+#endif
 void argmax_rows(const float* row, int vn, int v0, int stride, int T, unsigned* slots, cudaStream_t s) {
     strata_ds4_launch(argmax_share_kernel, T, 1024, 0, s, row, vn, v0, slots, 1u, stride);
 }
@@ -3160,7 +3529,29 @@ void set_window_seq(unsigned* base, unsigned seq, cudaStream_t s) {
     strata_ds4_launch(write_window_seq, 1, 1, 0, s, base, seq);
 }
 void fused_post4_window(const float* x, const float* res, const float* post, const float* comb, float* out,
-                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s) {
+                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s, bool overlap4) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    constexpr int quarters[7] = {0,0,0,0,256,640,640};
+    const int tile = overlap4 && T > 0 && T <= 6 ? quarters[T] : 0;
+    if (tile && a.slots >= 2 && a.nm == 4) {
+        auto kernel = tile == 128 ? ar4_quarter_kernel<128> : tile == 256 ? ar4_quarter_kernel<256> :
+                      tile == 640 ? ar4_quarter_kernel<640> : ar4_quarter_kernel<1280>;
+        strata_ds4_launch(kernel, T*1280/tile, 128, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride,
+                          a.bflags, mi, a.slots, offset, base);
+        return;
+    }
+    constexpr int stripe[7] = {0,128,0,0,0,0,0};
+    const int split = overlap4 && T > 0 && T <= 6 ? stripe[T] : 0;
+    if (split && a.slots >= 2 && a.nm == 4) {
+        auto kernel = split == 128 ? ar4_overlap_kernel<128> : split == 256 ? ar4_overlap_kernel<256> :
+                      split == 512 ? ar4_overlap_kernel<512> : ar4_overlap_kernel<640>;
+        const int blocks = (T*1280 + split - 1) / split;
+        static_assert(kArBlocks >= 60, "insufficient per-stripe flags");
+        strata_ds4_launch(kernel, blocks, 128, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride,
+                          a.bflags, mi, a.slots, offset, base);
+        return;
+    }
+#endif
     const int grid = T == 1 ? 8 : T <= 3 ? 4 : T == 4 ? 8 : 12;
     strata_ds4_launch(ar4_post_kernel<2>, grid, 256, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride,
                       a.bflags, mi, 0, a.slots, offset, base);

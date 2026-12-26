@@ -178,6 +178,15 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 void sparse_attn_packed_fast(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+/// Short single-sequence CUDA windows (HD=512). One block owns both the old
+/// ring slot and its replacement. The second kernel includes the O epilogue.
+void decode_window512(float* x, uint8_t* ring, uint16_t* ext, int n, int T, const Finish& f,
+                      uint8_t* backup, cudaStream_t s);
+bool decode_attn512(const float* q, const uint16_t* win, const void* ckv, const int* sel, int stride,
+                    const AttnRows& a, const float* sink, int heads, int T, float scale, float* out,
+                    const AttnScratch& scr, const Finish& f, cudaStream_t s);
+#endif
 /// The window buffer: ext[r] = ring[(p0 - n + r) % n] for the n rows before p0 (zeros before position 0); afterwards
 /// ring[(p0 + t) % n] = ext[n + t] for t < T.  The ring's rows kKvFp8 (each group of 32 at the smallest power-of-two
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:
@@ -296,6 +305,11 @@ void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const in
 /// E row (E host-mapped) into erow.
 void markov_share(float* logits, const uint16_t* H, const uint16_t* erow, int vn, int R, cudaStream_t s);
 void argmax_rows(const float* row, int vn, int v0, int stride, int T, unsigned* slots, cudaStream_t s);
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+void markov_chain4(float* rows, int stride, int vn, int v0, int member, int count,
+                   const uint16_t* weights, uint16_t* erow, const uint16_t* table, int* tokens,
+                   unsigned* slots, const unsigned* generation, cudaStream_t s);
+#endif
 void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s);
 void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow, int R,
                  cudaStream_t s);
@@ -343,7 +357,7 @@ constexpr int kArBlocks = 64;
 // The base sequence is written on the same stream before any graph in the window.
 void set_window_seq(unsigned* base, unsigned seq, cudaStream_t s);
 void fused_post4_window(const float* x, const float* res, const float* post, const float* comb, float* out,
-                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s);
+                        int T, const ArGroup& a, int mi, unsigned offset, const unsigned* base, cudaStream_t s, bool overlap4 = false);
 void fused_post4(const float* x, const float* res, const float* post, const float* comb, float* out,
                  int T, const ArGroup& a, int mi, unsigned seq, bool prefetch, cudaStream_t s);
 void split_norm4(const float* h, const float* prev, const float* w, int T, float eps, float* x,

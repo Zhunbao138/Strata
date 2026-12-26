@@ -376,11 +376,49 @@ struct DsparkAdaptive {
     }
 } g_dspark_adapt;
 
+// Per-request feedback for a marginal DSpark row. Use the block already computed,
+// changing only the prefix sent to the unchanged greedy verifier. Repeatedly
+// rejected trials suspend exploration. Already long prefixes gain little from
+// extending the verify window, especially when full rounds are common.
+struct DraftDepth {
+    bool enabled = true;
+    float floor = 0.35f;
+    float recent = 0;
+    int rounds = 0, misses = 0, pause = 0;
+    int trials = 0, hits = 0;
+
+    int choose(int base, int bound, const std::vector<float>& conf, int64_t pos) const {
+        if (rounds < 4 || pause || recent >= 2.5f || base >= 2 || base >= bound || pos >= 32768) return base;
+        const float threshold = pos < 8192 ? floor : std::max(0.43f, floor);
+        return base + (conf[(size_t) base] >= threshold ? 1 : 0);
+    }
+
+    void record(int base, int offered, int accepted) {
+        recent += 0.25f * ((float) accepted - recent);
+        ++rounds;
+        if (pause) --pause;
+        if (offered == base) return;
+        ++trials;
+        if (accepted == offered) {
+            ++hits;
+            misses = 0;
+        } else {
+            misses = std::min(4, misses + 1);
+            if (misses >= 2) pause = 1 << misses;
+        }
+    }
+
+    void report() const {
+        if (trials > 0)
+            std::fprintf(stderr, "ds4: adaptive depth rounds=%d trials=%d hits=%d\n", rounds, trials, hits);
+    }
+};
+
 static bool g_suffix_cli_set = false;
 
 bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f) {
+           int& accepted, std::string& err, float cum_min = -1.0f, DraftDepth* control = nullptr) {
     out.clear();
     offered = accepted = 0;
     const bool try_dspark = spec && room > 1 && m.draft_block() > 0 && g_dspark_adapt.should_draft();
@@ -406,6 +444,14 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         while (keep < (int) drafts.size() && keep < room - 1 && keep < g_spec_depth && conf[(size_t) keep] >= conf_min &&
                (cum *= conf[(size_t) keep]) >= cum_min)
             ++keep;
+        const int base = keep;
+        const bool adapt = control && control->enabled && temperature <= 0.0f && conf_min == 0.5f &&
+                           cum_min == 0.0f && m.adaptive_depth();
+        if (adapt) {
+            const int bound = std::min({(int) drafts.size(), (int) conf.size(), room - 1, g_spec_depth});
+            keep = control->choose(base, bound, conf, m.pos());
+            if (!keep) control->record(0, 0, 0);
+        }
         if (keep > 0) {
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
@@ -423,6 +469,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
             out.push_back(next);
+            if (adapt) control->record(base, keep, acc);
             g_dspark_adapt.on_spec(rt_now() - rt0, acc + 1);
             offered = keep;
             accepted = acc;
@@ -462,6 +509,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
 }
 
 struct Req {
+    DraftDepth depth;
     long long max_new = 0;
     float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
     int top_k = 64;
@@ -631,6 +679,8 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
         else if (k == "rid") r.rid = std::atoll(v.c_str());
     }
+    // Explicit user confidence settings always take precedence.
+    r.depth.enabled = !geni && r.conf < 0 && r.cum < 0;
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
 
@@ -1573,7 +1623,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum)) {
+                           off, acc, err, r.cum, &r.depth)) {
                     if (gpu_fatal_text(err)) die_gpu_fatal(err);
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     finish = "cancel";
@@ -1593,6 +1643,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         //  the checkpoint at this prompt's end)
         stat_line();
         const double t2 = now_ms();
+        r.depth.report();
         // (a request that ended on an ERR line - the NaN stop above - is over with that line: a DONE after it would be read by the
         //  next request as its own, and every answer after it would arrive one request late)
         if (!nan_stop) {
@@ -1694,6 +1745,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         };
         const auto finish_act = [&](Act& a) {
             const double t2 = now_ms();
+            a.r.depth.report();
             std::printf("DONE %lld %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", a.r.rid, a.produced, a.r.ids.size(),
                         a.t1 - a.P.t0, t2 - a.t1, a.finish, a.d_acc, a.d_off, a.P.from);
             std::fflush(stdout);
@@ -1716,7 +1768,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // (with several running, a round's tokens all at once: every one then needs the model in the same step, so
         //  their rounds go through it together - the drafts of each in one window; Project Maya #611)
         size_t several_n = 0;
-        for (auto& ap : acts) several_n += ap->reading ? 0 : 1;
+        for (auto& ap : acts) {
+            if (acts.size() > 1) ap->r.depth.enabled = false;
+            several_n += ap->reading ? 0 : 1;
+        }
         const bool several = several_n > 1;
         for (auto& ap : acts) {
             Act& a = *ap;
@@ -1766,7 +1821,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int off = 0, acc = 0;
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
             if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
-                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum)) {
+                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum, &a.r.depth)) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 a.finish = "cancel";
                 a.done = true;

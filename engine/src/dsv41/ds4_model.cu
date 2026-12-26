@@ -3758,7 +3758,7 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
-            if (!dalloc(d, d.window_seq, 1, err)) return false;
+            if (!dalloc(d, d.window_seq, 2, err)) return false;
             if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hccnt, kWin, err) || !hmap(d.hand, bounce_bytes(), err) || !hmap(d.hand_flag, 32, err) ||
                 !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) || !dalloc(d, d.grp_ent, P, err) ||
                 !dalloc(d, d.n_groups, 4, err))
@@ -4309,7 +4309,7 @@ struct Model::Impl {
                 std::all_of(L.begin(), L.end(), [](const Layer& l) {
                     return l.n_exp > 0 && l.n_vram == l.n_exp && l.n_main == l.n_exp && l.vram_tab;
                 });
-            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 16777215;
+            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 268435455;
             std::fprintf(stderr,"ds4: decode mask=%d resident=%d ahead=%d\n",decode_mask,(int)resident4,ahead_mode);
         }
 #endif
@@ -12024,6 +12024,49 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st));
                 CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) y * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st));
             }
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            // Each capture is local to one device. Instantiate every participant
+            // before starting any wait. Only the epoch and first input row vary.
+            bool chain = (decode_mask & 134217728) && fast_draft() && !prof_on &&
+                         nm == 4 && R == 256 && K == T && K == 5;
+            cudaGraphExec_t execs[4] = {};
+            for (int m = 0; chain && m < 4; ++m) {
+                Dev& e = devs[(size_t) hg[(size_t) m]];
+                CK(cudaSetDevice(e.id));
+                auto& entry = e.decode_graphs[{2*kMaxL, K}];
+                if (entry.disabled) { chain = false; break; }
+                if (!entry.exec) {
+                    cudaGraph_t graph = nullptr;
+                    auto status = cudaStreamBeginCapture(e.st, cudaStreamCaptureModeRelaxed);
+                    if (status == cudaSuccess) {
+                        markov_chain4(m ? e.logits_part : hd.logits, m ? e.mk_vn : V, e.mk_vn, e.mk_v0, m, K,
+                                      e.mk_share, e.mk_erow, h_mk_embed, e.mk_ints, mk_slots, e.window_seq + 1, e.st);
+                        status = cudaStreamEndCapture(e.st, &graph);
+                        if (status == cudaSuccess)
+                            status = cudaGraphInstantiate(&entry.exec, graph, nullptr, nullptr, 0);
+                        if (graph) cudaGraphDestroy(graph);
+                    }
+                    if (status != cudaSuccess) {
+                        entry.disabled = true;
+                        chain = false;
+                        cudaGetLastError();
+                        std::fprintf(stderr, "ds4: Markov graph fallback GPU=%d %s\n", e.id, cudaGetErrorString(status));
+                        break;
+                    }
+                    CK(cudaGraphUpload(entry.exec, e.st));
+                    std::fprintf(stderr, "ds4: GPU=%d Markov graph ready T=%d\n", e.id, K);
+                }
+                set_window_seq(e.window_seq + 1, seq, e.st);
+                execs[m] = entry.exec;
+            }
+            if (chain) {
+                for (int m = 0; m < 4; ++m) {
+                    Dev& e = devs[(size_t) hg[(size_t) m]];
+                    CK(cudaSetDevice(e.id));
+                    CK(cudaGraphLaunch(execs[m], e.st));
+                }
+            } else
+#endif
             for (int i = 0; i < K; ++i)
                 for (int m = 0; m < nm; ++m) {
                     Dev& e = devs[(size_t) hg[(size_t) m]];
@@ -14966,7 +15009,6 @@ struct Model::Impl {
         // the window rows: the ring's (positions p0 - win ..) then this window's, each query its own 128.  A DSpark
         // block's ring holds the trunk's main KV (positions <= p0 - 1, seeded); its block of drafts attends to all of
         // that ring and to the whole block, and leaves the ring as it was
-        ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -14976,8 +15018,19 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
-        finish(kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        uint8_t* backup = !l.mtp && spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const bool fuse_attn = (decode_mask & 16777216) && !l.mtp && wp.nrow == 0 && HD == 512 &&
+                               T >= 1 && T <= 6 && T <= g.win && !dump_s_on(l.il);
+        if (fuse_attn)
+            decode_window512(kvr, A.win, d.ext, g.win, T, fk, backup, s);
+        else
+#endif
+        {
+            ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);
+            finish(kvr, T, HD, HD, fk, s);
+            if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, backup);
+        }
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
         AttnRows ar;
@@ -15146,9 +15199,6 @@ struct Model::Impl {
             iota_rows(topk_r, T, T, (int) topk_stride(), s);
         }
         if (NHL > 0) {
-            sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
-                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
-            dump_sub(d, "o", l.il, p0, T, o_r, (size_t) T * HQ * 4);
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) p0;
@@ -15156,6 +15206,14 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = 1;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (fuse_attn && ckv_fmt == kKvFp4 && decode_attn512(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, T,
+                                             1.0f / std::sqrt((float) HD), o_r, d.attn_scr, fo, s))
+                return true;
+#endif
+            sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
+                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
+            dump_sub(d, "o", l.il, p0, T, o_r, (size_t) T * HQ * 4);
             finish(o_r, T * NHL, HD, HD, fo, s);
             dump_sub(d, "o_fin", l.il, p0, T, o_r, (size_t) T * HQ * 4);
         }
@@ -15618,18 +15676,19 @@ struct Model::Impl {
             const bool link = next < g.nl && L[(size_t) next].eg < 0 &&
                               std::find(g.d_targets.begin(), g.d_targets.end(), next) == g.d_targets.end();
             const unsigned first = (unsigned) l.il * 2 + 1;
+            const bool overlap4 = (tune & 33554432) != 0;
             auto bridge = [&]() -> bool {
                 if (!project_out()) return false;
-                fused_post4_window(d.ao, d.h, d.a_post, d.a_comb, d.h2, T, ag, mi, first, d.window_seq, s);
+                fused_post4_window(d.ao, d.h, d.a_post, d.a_comb, d.h2, T, ag, mi, first, d.window_seq, s, overlap4);
                 std::swap(d.h, d.h2);
                 const bool ok = ffn();
                 std::swap(d.h, d.h2);
                 if (!ok) return false;
-                fused_post4_window(d.moe_out, d.h2, d.f_post, d.f_comb, d.h, T, ag, mi, first+1, d.window_seq, s);
+                fused_post4_window(d.moe_out, d.h2, d.f_post, d.f_comb, d.h, T, ag, mi, first+1, d.window_seq, s, overlap4);
                 return !link || project(member(L[(size_t) next], mi));
             };
             auto& entry = d.decode_graphs[{kMaxL + l.il, T}];
-            const int mode = (tune & (511 | 524288 | 4194304)) | (link ? 262144 : 0);
+            const int mode = (tune & (511 | 524288 | 4194304 | 33554432)) | (link ? 262144 : 0);
             if (!entry.run(s, d.h, mode, d.id, l.il, T, "Bridge", bridge, err)) return false;
             // Host state advances on every call, including graph replay and eager fallback.
             d.ar_seq += 2;
@@ -16500,6 +16559,10 @@ void Model::set_images(std::vector<Image> images) {
     p_->imgs = std::move(images);
 }
 int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
+bool Model::adaptive_depth() const {
+    return (p_->decode_mask & 67108864) && p_->fast_draft() && p_->g.d_block == 5 &&
+           p_->pen_n <= 0 && !p_->prof_on && !p_->dump_s && p_->imgs.empty();
+}
 bool Model::gpus_are_gfx12() const { return p_->rdna4(); }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter, int useful) {
