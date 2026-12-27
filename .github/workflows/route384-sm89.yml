@@ -10,12 +10,12 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     env:
-      SOURCE_REV: 044357848ba281a9b687a723ffb8053e577a598c
+      SOURCE_REV: abebae8013fcdd1bf68f276bf0edc49b7eb4c22c
       CUDA_PATH: C:\runner-cuda
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 044357848ba281a9b687a723ffb8053e577a598c
+          ref: abebae8013fcdd1bf68f276bf0edc49b7eb4c22c
           persist-credentials: false
           sparse-checkout: |
             engine/src/dsv41
@@ -52,7 +52,7 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           nvcc --version || exit /b 1
-          cmake -G Ninja -S engine/src/dsv41 -B build -DSTRATA_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89-real -DSTRATA_BUILD_ID=044357848 -DCUDAToolkit_ROOT=C:/runner-cuda -DCMAKE_CUDA_COMPILER=C:/runner-cuda/bin/nvcc.exe || exit /b 1
+          cmake -G Ninja -S engine/src/dsv41 -B build -DSTRATA_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89-real -DSTRATA_BUILD_ID=abebae801 -DCUDAToolkit_ROOT=C:/runner-cuda -DCMAKE_CUDA_COMPILER=C:/runner-cuda/bin/nvcc.exe || exit /b 1
           cmake --build build --parallel 3 --target ds4_router_rule_test ds4_router_cuda_test strata-dsv41 || exit /b 1
           build\ds4_router_rule_test.exe || exit /b 1
           build\strata-dsv41.exe --version || exit /b 1
@@ -84,7 +84,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Rule test failed' }
           @'
           Unofficial Windows x64 CUDA 12.9 sm_89 test build from PR 11729.
-          Source commit 044357848ba281a9b687a723ffb8053e577a598c
+          Source commit abebae8013fcdd1bf68f276bf0edc49b7eb4c22c
           Extract the complete archive to a new directory. Use a compatible NVIDIA driver.
           No weights or toolkit are included. This unsigned test build targets Ada GPUs.
           From PowerShell, run .\ds4_router_rule_test.exe
@@ -93,7 +93,13 @@ jobs:
           For your usual deterministic two-GPU test, run separate processes in ABBA order.
           A uses $env:DS4_ROUTE384='0' and B uses $env:DS4_ROUTE384='1'.
           Leave DS4_SYNC unset. Use --verbose and check stderr for "route384 fused dispatch".
-          Only eligible single-sequence windows with a fully resident layer can use this path.
+          In CLI mode, pass --ids with the same text input and --window 6 --n 24 --temperature 0.
+          Use a different --dump-logits filename for each run. The CLI writes the prompt
+          logits and one final block. --serve does not apply the CLI --window setting.
+          For serving, use one active sequence with DSpark verification of 2-6 rows or
+          a short prompt. Use fresh processes and report the actual dispatch log.
+          Both fully resident and mixed GPU / CPU layers are supported. The optional
+          PCIe window streaming path that rewrites device pointers falls back.
           If the message is absent, report fallback-only coverage. Do not force residency.
           '@ | Set-Content -Encoding ascii README.txt
           @(Get-ChildItem -File -Recurse) | Sort-Object FullName | ForEach-Object {
@@ -104,7 +110,7 @@ jobs:
           Pop-Location
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: strata-dsv41-044357848-windows-x64-cuda129-sm89
+          name: strata-dsv41-abebae801-windows-x64-cuda129-sm89
           path: route384-test/
           retention-days: 14
           if-no-files-found: error
