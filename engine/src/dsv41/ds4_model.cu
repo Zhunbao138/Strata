@@ -15984,6 +15984,11 @@ bool Model::restore(int64_t limit) { return p_->restore(limit); }
 void Model::pin() { p_->pin(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
+size_t Model::snapshot_bytes() const { return p_->slot_bytes(); }
+uint64_t Model::snapshot_ram_available() {
+    const uint64_t bytes = ram_avail();  // Includes the process's cgroup limits on Linux.
+    return bytes == ~uint64_t{0} ? 0 : bytes;
+}
 uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at) { return p_->slot_save(out, err, at); }
 bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
     return p_->slot_load(data, bytes, n_pos, err);

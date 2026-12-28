@@ -406,6 +406,12 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
   endif()
 endif()
 
+if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${_dsv41_tests_dir}/ds4_tier_test.cpp")
+  add_executable(ds4_tier_test "${_dsv41_tests_dir}/ds4_tier_test.cpp")
+  target_include_directories(ds4_tier_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME ds4_tier_test COMMAND ds4_tier_test)
+endif()
+
 # Host multi-vendor architecture & policy unit test (zero GPU required).
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_mv_arch_test.cpp")
   add_executable(ds4_mv_arch_test "${_dsv41_tests_dir}/ds4_mv_arch_test.cpp")

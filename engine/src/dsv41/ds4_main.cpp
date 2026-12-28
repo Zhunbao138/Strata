@@ -36,6 +36,7 @@
 #include "strata/platform/io_priority.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_slotmeta.hpp"
+#include "ds4_tier.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -686,6 +687,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const bool reuse = std::getenv("STRATA_DS4_REUSE") == nullptr || std::atoi(std::getenv("STRATA_DS4_REUSE")) != 0;
     int slot_max = slot_keep ? std::max(0, (int) env_num("STRATA_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("STRATA_DS4_SLOT_MIN", 1024));
+    // Persistent slots own their directory and survive exit. Temporary tiers never scan it.
+    strata::ds4::SequenceTiers tiers(reuse && !slot_keep, slot_min, strata::ds4::Model::snapshot_ram_available);
     const double slot_days = env_num("STRATA_DS4_SLOT_DAYS", 7);
     const uint64_t slot_budget = (uint64_t) (env_num("STRATA_DS4_SLOT_GB", 16) * 1073741824.0);
     namespace fs = std::filesystem;
@@ -1185,7 +1188,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
         // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
         // as a continuation, the take below would never run for the folder's conversations, the case they are for
-        if ((n_state > 0 || slot_max <= 0) && c == n_state && n_state < r.ids.size()) {   // (slots off: as before)
+        if ((n_state > 0 || (slot_max <= 0 && !tiers.active())) && c == n_state && n_state < r.ids.size()) {   // (slots off: as before)
             from = n_state;
             continued = true;
         }
@@ -1193,7 +1196,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             // CONVERSATION SLOTS: this prompt does not continue the conversation in the model - that one is set aside
             // first (another one takes the model, and its state is lost otherwise), then the kept conversation this
             // prompt does continue is taken back - if it goes further back than the checkpoints the state itself holds
-            if (held.empty()) slot_put("");
+            if (held.empty()) {
+                if (tiers.active()) tiers.park(m);
+                else slot_put("");
+            }
             const int64_t limit = (int64_t) std::min(c, r.ids.size() - 1);
             const int64_t rs = m.restorable(limit);
             bool whole = false;
@@ -1201,11 +1207,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             //  when it covers more than either)
             const int pi = prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
-            const size_t back = pics.empty() ? slot_take(r.ids, std::max(rs > 0 ? (size_t) rs : 0, plen), whole) : 0;
+            const size_t floor = std::max(rs > 0 ? (size_t) rs : 0, plen);
+            bool failed = false;
+            size_t back = 0;
+            if (pics.empty())
+                back = tiers.active() ? tiers.take(m, r.ids, floor, whole, failed) : slot_take(r.ids, floor, whole);
             if (back > 0) {
                 from = back;
                 took = true;
                 continued = whole;
+            } else if (failed) {
+                // A partially applied snapshot invalidates the previous sequence's restore points.
+                m.reset();
             } else if (pi >= 0 && prefix_take(pi)) {
                 from = plen;
                 took = true;   // (the state that comes back holds no pictures)
@@ -1213,6 +1226,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 from = (size_t) m.pos();
             else m.reset();
         }
+        // Take the requested snapshot before a full cache evicts anything to fit the outgoing one.
+        if (tiers.active()) tiers.trim();
         if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
         if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
             std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
@@ -1467,7 +1482,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const auto prompt_end = [&](Prompt& P) {
         held = std::move(P.pics);
         m.checkpoint(0);
-        if (!P.continued && slot_max > 0) m.pin();   // (a new run of prompts: where it may be rendered again from)
+        if (!P.continued && (slot_max > 0 || tiers.active())) m.pin();   // (a new run of prompts: where it may be rendered again from)
     };
     const auto prompt_in = [&](Req& r, bool geni, const std::string& tag, const std::function<bool()>& stop_now,
                                Prompt& P) -> bool {
