@@ -1,0 +1,81 @@
+TIER bench_mib=196608
+TIER park tokens=3007 bytes=11571985 ms=22.242
+TIER park tokens=3007 bytes=11571985 ms=9.649
+TIER park tokens=3007 bytes=11571985 ms=6.630
+TIER park tokens=3007 bytes=11571985 ms=6.757
+TIER park tokens=2990 bytes=14487533 ms=15.593
+TIER park tokens=2990 bytes=14487533 ms=23.922
+TIER park tokens=2990 bytes=14487533 ms=27.070
+TIER park tokens=2990 bytes=14487533 ms=23.413
+TIER park tokens=2991 bytes=14487905 ms=21.141
+TIER restore tier=ram ok=1 tokens=2990 bytes=14487533 io_ms=0.000 ms=16.286
+TIER park tokens=2990 bytes=14487533 ms=3.988
+TIER restore tier=ram ok=1 tokens=2990 bytes=14487533 io_ms=0.000 ms=5.413
+TIER park tokens=2990 bytes=14487533 ms=4.043
+TIER restore tier=ram ok=1 tokens=2990 bytes=14487533 io_ms=0.000 ms=6.090
+TIER park tokens=3008 bytes=14504165 ms=11.865
+TIER restore tier=ram ok=1 tokens=2990 bytes=14487533 io_ms=0.000 ms=4.662
+TIER park tokens=3008 bytes=14504165 ms=12.360
+TIER restore tier=ram ok=1 tokens=2991 bytes=14487905 io_ms=0.000 ms=5.576
+TIER park tokens=3008 bytes=14504165 ms=4.034
+TIER restore tier=ram ok=1 tokens=2990 bytes=14487533 io_ms=0.000 ms=5.877
+TIER park tokens=3008 bytes=14504165 ms=12.772
+TIER restore tier=ram ok=1 tokens=2990 bytes=14487533 io_ms=0.000 ms=5.636
+TIER park tokens=3008 bytes=14504165 ms=21.441
+TIER restore tier=ram ok=1 tokens=3002 bytes=11571985 io_ms=0.000 ms=12.642
+TIER park tokens=3010 bytes=14506013 ms=8.152
+TIER restore tier=ram ok=1 tokens=3002 bytes=11571985 io_ms=0.000 ms=7.681
+TIER park tokens=3008 bytes=14504165 ms=7.939
+TIER restore tier=ram ok=1 tokens=3002 bytes=11571985 io_ms=0.000 ms=7.849
+TIER park tokens=3008 bytes=14504165 ms=8.086
+TIER restore tier=ram ok=1 tokens=3002 bytes=11571985 io_ms=0.000 ms=7.880
+TIER bench_mib=1
+TIER park tokens=3008 bytes=14504165 ms=4.717
+TIER spill bytes=14508032 ms=40.702 direct=1
+TIER park tokens=3008 bytes=14504165 ms=4.376
+TIER spill bytes=14508032 ms=40.851 direct=1
+TIER park tokens=3008 bytes=14504165 ms=4.217
+TIER spill bytes=14508032 ms=40.283 direct=1
+TIER park tokens=3008 bytes=14504165 ms=4.239
+TIER spill bytes=14508032 ms=40.333 direct=1
+TIER park tokens=2990 bytes=14487533 ms=6.914
+TIER spill bytes=14487552 ms=43.814 direct=1
+TIER park tokens=2990 bytes=14487533 ms=4.096
+TIER spill bytes=14487552 ms=40.728 direct=1
+TIER park tokens=2990 bytes=14487533 ms=6.817
+TIER spill bytes=14487552 ms=43.391 direct=1
+TIER park tokens=2990 bytes=14487533 ms=6.964
+TIER spill bytes=14487552 ms=43.808 direct=1
+TIER park tokens=2991 bytes=14487905 ms=6.887
+TIER restore tier=ssd ok=1 tokens=2990 bytes=14487533 io_ms=29.006 ms=36.937
+TIER spill bytes=14491648 ms=37.474 direct=1
+TIER park tokens=2990 bytes=14487533 ms=5.012
+TIER restore tier=ssd ok=1 tokens=2990 bytes=14487533 io_ms=28.075 ms=36.602
+TIER spill bytes=14487552 ms=42.857 direct=1
+TIER park tokens=2990 bytes=14487533 ms=4.747
+TIER restore tier=ssd ok=1 tokens=2990 bytes=14487533 io_ms=27.758 ms=36.703
+TIER spill bytes=14487552 ms=37.719 direct=1
+TIER park tokens=3008 bytes=14504165 ms=4.915
+TIER restore tier=ssd ok=1 tokens=2990 bytes=14487533 io_ms=25.952 ms=34.577
+TIER spill bytes=14508032 ms=37.148 direct=1
+TIER park tokens=3008 bytes=14504165 ms=4.684
+TIER restore tier=ssd ok=1 tokens=2991 bytes=14487905 io_ms=26.370 ms=34.860
+TIER spill bytes=14508032 ms=37.165 direct=1
+TIER park tokens=3008 bytes=14504165 ms=4.662
+TIER restore tier=ssd ok=1 tokens=2990 bytes=14487533 io_ms=26.777 ms=34.982
+TIER spill bytes=14508032 ms=37.038 direct=1
+TIER park tokens=3008 bytes=14504165 ms=4.648
+TIER restore tier=ssd ok=1 tokens=2990 bytes=14487533 io_ms=27.564 ms=35.996
+TIER spill bytes=14508032 ms=36.749 direct=1
+TIER park tokens=3008 bytes=14504165 ms=6.597
+TIER restore tier=ssd ok=1 tokens=3002 bytes=14504165 io_ms=27.613 ms=38.607
+TIER spill bytes=14508032 ms=37.163 direct=1
+TIER park tokens=3010 bytes=14506013 ms=5.154
+TIER restore tier=ssd ok=1 tokens=3002 bytes=14504165 io_ms=26.241 ms=37.889
+TIER spill bytes=14508032 ms=36.960 direct=1
+TIER park tokens=3008 bytes=14504165 ms=5.923
+TIER restore tier=ssd ok=1 tokens=3002 bytes=14504165 io_ms=26.109 ms=36.927
+TIER spill bytes=14508032 ms=36.925 direct=1
+TIER park tokens=3008 bytes=14504165 ms=5.943
+TIER restore tier=ssd ok=1 tokens=3002 bytes=14504165 io_ms=26.648 ms=37.211
+TIER spill bytes=14508032 ms=37.299 direct=1
