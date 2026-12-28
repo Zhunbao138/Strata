@@ -1,0 +1,51 @@
+name: DeepSeek V4.1 Metal compile checks
+on:
+  push:
+    branches: [ci/dsv41-verify-metal-1228]
+permissions:
+  contents: read
+jobs:
+  macos:
+    if: github.repository == 'Zhunbao138/Strata'
+    name: "DeepSeek Metal / PR ${{ matrix.pr }}"
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - pr: "11729"
+            rev: "abebae8013fcdd1bf68f276bf0edc49b7eb4c22c"
+          - pr: "11734"
+            rev: "ea5df94667be14c31ecc6b34feef517b1763a8d4"
+          - pr: "11560"
+            rev: "7c9d966cbad4851d95ae1ad8d07fd20f8a1136f2"
+          - pr: "11561"
+            rev: "9c88ab1276d56ccbe398a3b78bbbe1c8a0288714"
+          - pr: "11562"
+            rev: "a1f55928c201fbcc49e59dff5bbef2cdbb19060a"
+          - pr: "11563"
+            rev: "14ef3d3ad49d57c0cc04689db3b3c81e43bfbac0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.rev }}
+      - name: Verify source and macOS toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.rev }}"
+          sw_vers
+          xcodebuild -version
+          cmake --version
+          command -v ninja || brew install ninja
+      - name: Download pinned Apple headers
+        run: |
+          curl --fail --retry 3 -sSL https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip -o metal-cpp.zip
+          echo "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4  metal-cpp.zip" | shasum -a 256 -c -
+          unzip -q metal-cpp.zip -d _mcpp
+      - name: Configure and link the DeepSeek executable
+        run: |
+          cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_DS4_METAL=ON -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp"
+          cmake --build build-metal --target strata_ds4 --parallel 3
+          file build-metal/strata_ds4
