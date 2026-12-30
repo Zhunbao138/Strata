@@ -1,5 +1,6 @@
 name: Route384 Windows CUDA 12.9 SM89
 on:
+  workflow_dispatch:
   push:
     branches: [ci/route384-sm89]
 permissions:
