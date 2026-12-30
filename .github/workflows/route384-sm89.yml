@@ -20,6 +20,12 @@ jobs:
           sparse-checkout: |
             engine
             tools/packaging
+      - name: Check the source revision before building
+        shell: pwsh
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or ($head -ne $env:SOURCE_REV)) { throw "Source mismatch" }
+          "Building $head"
       - name: Fetch NVIDIA CUDA components and verify SHA256
         shell: pwsh
         run: |
